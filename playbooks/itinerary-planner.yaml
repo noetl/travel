@@ -122,10 +122,11 @@ workload:
     compare_render: true
 
 keychain:
-  # Existing provider secrets only. Keychain expressions use bare workload
-  # references per the playbook authoring guide.
+  # Provider-backed Secret Manager entries. The distributed runtime resolves
+  # `provider` + `map` (path templates are workload fields) and fills a bare
+  # `{{ keychain.<name>.<field> }}` at dispatch. `kind: secrets` is the old
+  # wallet label; the resolver does not read it.
   - name: openai_token
-    kind: secrets
     provider: gcp
     scope: global
     auth: "{{ gcp_auth }}"
@@ -133,7 +134,6 @@ keychain:
       api_key: "{{ openai_secret_path }}"
 
   - name: anthropic_token
-    kind: secrets
     provider: gcp
     scope: global
     auth: "{{ gcp_auth }}"
@@ -564,8 +564,8 @@ workflow:
         loaded_slot_state: "{{ load_slot_state.data | default({}) }}"
         ai_provider: "{{ workload.ai_provider | default('openai') }}"
         llm_extraction_model: "{{ workload.llm_extraction_model }}"
-        openai_api_key: "{{ keychain.openai_token.api_key | default('') }}"
-        anthropic_api_key: "{{ keychain.anthropic_token.api_key | default('') }}"
+        openai_api_key: "{{ keychain.openai_token.api_key }}"
+        anthropic_api_key: "{{ keychain.anthropic_token.api_key }}"
         flight_provider: "{{ workload.flight_provider | default('duffel') }}"
         duffel_env: "{{ workload.duffel_env | default('test') }}"
         llm_extraction_enabled: "{{ workload.llm_extraction_enabled | default(true) }}"
