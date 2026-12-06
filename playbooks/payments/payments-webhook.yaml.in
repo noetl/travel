@@ -1,0 +1,171 @@
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: muno_payments_webhook
+  path: muno/playbooks/payments-webhook
+  description: |
+    Stripe webhook handler for muno checkouts (TEST MODE ONLY). Dispatched by
+    the gateway's push ingress (`POST /ingress/stripe-test`, Subscription
+    playbooks/subscriptions/stripe-test.yaml) after it verifies the
+    Stripe-Signature (`verify.type: stripe_signature`).
+
+    GENERATED FILE. Source: playbooks/payments/{payments-webhook.yaml.in,core.py,
+    pending.py,webhook.py,webhook_main.py,finalize_check.py,failed.py};
+    regenerate with `python3 scripts/build_payments_playbooks.py`.
+
+    The body is trusted for its event `id` ONLY: the event is re-fetched from
+    Stripe (GET /v1/events/{id}, test key), must be livemode:false, and is
+    deduplicated on checkouts/{id}.events_seen. Handled:
+
+      payment_intent.amount_capturable_updated  -> authorized, then finalize
+                                                   (child muno/playbooks/payments)
+      payment_intent.succeeded                  -> reconcile (settle owns confirmed)
+      payment_intent.payment_failed             -> payment_failed
+      payment_intent.canceled                   -> canceled
+      charge.refunded                           -> refunded (full) / refunded_minor
+      charge.dispute.created                    -> ops_review: dispute
+
+    Anything else completes with `transition: ignored`.
+
+    FAILURES. The gateway acks the delivery once forwarded, so Stripe never
+    redelivers. A transient failure (Firestore/Stripe unreachable, credential,
+    CAS conflict, internal) is therefore never a normal result: the event id is
+    written to payment_events/{event_id} (state pending) and the run ends
+    FAILED at `delivery_failed`. The finalize child is awaited and checked the
+    same way: a checkout still `authorized` after it (child error, timeout)
+    records the event pending and ends FAILED at `finalize_failed`; so does a
+    checkout left `booking` when the child failed after its claim.
+
+    REPLAY. {"id": "evt_..."} replays one known event by hand. Draining the
+    pending records is NOT done here: this playbook is reachable by any caller
+    the catalog lets execute it, so the scan lives in the system-only
+    muno/playbooks/payments-replay (generated from payments-replay.yaml.in),
+    which a scheduler runs. The handler is idempotent (events_seen), and a
+    replay of an already-recorded capture event routes to finalize again while
+    the checkout is `authorized` or `booking` (claimed but not settled; finalize
+    moves a claim older than 10 minutes to needs_review). After 8 failures a
+    record goes to `exhausted` (ops alert).
+
+workload:
+  id: ""
+
+workflow:
+  - step: start
+    desc: Entry point
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: handle_event
+
+  - step: handle_event
+    desc: Re-fetch the event from Stripe, dedupe, and move the checkout
+    tool:
+      kind: python
+      input:
+        event_id: "{{ workload.id | default('') }}"
+      code: |
+        # @@INCLUDE core.py pending.py webhook.py webhook_main.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - when: "{{ handle_event.route == 'finalize' }}"
+          step: finalize_checkout
+        - when: "{{ handle_event.route == 'retry' }}"
+          step: delivery_failed
+        - step: done
+
+  - step: delivery_failed
+    desc: Fail the run on a transient handler failure (the event is pending replay)
+    tool:
+      kind: python
+      input:
+        failure: "{{ handle_event }}"
+      code: |
+        # @@INCLUDE failed.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: finalize_checkout
+    desc: Book and settle via the same idempotent finalize the SPA calls
+    # Awaited (return_result) so `check_finalize` sees the outcome. A ONE-ITEM
+    # LIST so the error rule is evaluated (single_tool_policy_rule_test): a
+    # failed or timed-out child still reaches `check_finalize`, which records
+    # the event pending and fails the run if the checkout was not finalized.
+    tool:
+      - finalize:
+          kind: playbook
+          path: muno/playbooks/payments
+          return_result: true
+          # run + the 180s provider booking + settle (capture/cancel, Firestore).
+          timeout: 300
+          payload:
+            uid: "{{ handle_event.finalize_uid }}"
+            action: finalize
+            checkout_id: "{{ handle_event.checkout_id }}"
+          spec:
+            policy:
+              rules:
+                - when: "{{ output.status == 'error' }}"
+                  then:
+                    do: continue
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: check_finalize
+
+  - step: check_finalize
+    desc: Re-read the checkout; still authorized (or booking after a child error) means finalize failed (record pending, fail the run)
+    tool:
+      kind: python
+      input:
+        handle: "{{ handle_event }}"
+        finalize_result: "{{ finalize_checkout | default({}) }}"
+      code: |
+        # @@INCLUDE core.py pending.py finalize_check.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        # Own sinks, not delivery_failed/done: those were skipped when
+        # handle_event routed here (scripts/playbook_skip_topology_test.py).
+        - when: "{{ check_finalize.route == 'retry' }}"
+          step: finalize_failed
+        - step: finalized
+
+  - step: finalize_failed
+    desc: Fail the run when the finalize child did not finalize the checkout (the event is pending replay)
+    tool:
+      kind: python
+      input:
+        failure: "{{ check_finalize }}"
+      code: |
+        # @@INCLUDE failed.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: finalized
+    desc: The finalize child claimed or settled the checkout
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: done
+    desc: Nothing further for this event
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: end
+    tool:
+      kind: noop

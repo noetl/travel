@@ -1,0 +1,155 @@
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: muno_payments_replay
+  path: muno/playbooks/payments-replay
+  description: |
+    SYSTEM ONLY. Drains one pending Stripe webhook event per run (TEST MODE
+    ONLY). Executed periodically by a scheduler under its own identity, never
+    by a traveller (go-live checklist, docs/architecture/payments-stripe.md).
+
+    GENERATED FILE. Source: playbooks/payments/{payments-replay.yaml.in,core.py,
+    pending.py,webhook.py,replay.py,replay_view.py,finalize_check.py,failed.py};
+    regenerate with `python3 scripts/build_payments_playbooks.py`.
+
+    AUTHORIZATION. `uid` is the caller; behind the gateway it is overwritten
+    with the session's verified Auth0 subject, the same identity the payments
+    owner checks use. Only a subject in the code constant REPLAY_SYSTEM_UIDS
+    (replay.py) may replay; it ships empty, so every caller gets
+    `error: forbidden` and nothing is read until the owner adds the scheduler
+    principal. There is no workload switch that turns the check off.
+
+    RUN. Takes the payment_events record with state `pending` that failed
+    longest ago (Firestore runQuery state == pending ORDER BY failed_at_ms;
+    composite index in firestore.indexes.json) and sends its event id through
+    the webhook handler, the awaited finalize child and the same check as
+    muno/playbooks/payments-webhook. A failure bumps `attempts` and ends the
+    run FAILED; after 8 the record is `exhausted`. Nothing pending completes
+    with `transition: nothing_pending`.
+
+    RESULT. Counts and ids only: { status, action: replay, error?, event_id,
+    checkout_id, state, transition, route, replayed: 0|1, pending_recorded? }.
+    No checkout view (title, amounts, provider references).
+
+workload:
+  uid: ""
+
+workflow:
+  - step: start
+    desc: Entry point
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: replay_next
+
+  - step: replay_next
+    desc: Authorize the scheduler identity, take the oldest pending event and re-run the webhook handler
+    tool:
+      kind: python
+      input:
+        uid: "{{ workload.uid | default('') }}"
+      code: |
+        # @@INCLUDE core.py pending.py webhook.py replay_view.py replay.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - when: "{{ replay_next.route == 'finalize' }}"
+          step: finalize_checkout
+        - when: "{{ replay_next.route == 'retry' }}"
+          step: replay_failed
+        - step: done
+
+  - step: replay_failed
+    desc: Fail the run on a transient failure (the event stays pending)
+    tool:
+      kind: python
+      input:
+        failure: "{{ replay_next }}"
+      code: |
+        # @@INCLUDE failed.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: finalize_checkout
+    desc: Book and settle via the same idempotent finalize the SPA calls, as the checkout's owner
+    # Same shape as payments-webhook: awaited, and a ONE-ITEM LIST so the error
+    # rule is evaluated and a failed or timed-out child still reaches
+    # `check_finalize`.
+    tool:
+      - finalize:
+          kind: playbook
+          path: muno/playbooks/payments
+          return_result: true
+          timeout: 300
+          payload:
+            uid: "{{ replay_next.finalize_uid }}"
+            action: finalize
+            checkout_id: "{{ replay_next.checkout_id }}"
+          spec:
+            policy:
+              rules:
+                - when: "{{ output.status == 'error' }}"
+                  then:
+                    do: continue
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: check_finalize
+
+  - step: check_finalize
+    desc: Re-read the checkout; resolve the record once settled, keep it pending otherwise
+    tool:
+      kind: python
+      input:
+        handle: "{{ replay_next }}"
+        finalize_result: "{{ finalize_checkout | default({}) }}"
+      code: |
+        # @@INCLUDE core.py pending.py finalize_check.py replay_view.py@@
+        result = _replay_view(result)
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        # Own sinks: `replay_failed`/`done` were skipped when replay_next routed
+        # here (scripts/playbook_skip_topology_test.py).
+        - when: "{{ check_finalize.route == 'retry' }}"
+          step: finalize_failed
+        - step: finalized
+
+  - step: finalize_failed
+    desc: Fail the run when the finalize child did not settle the checkout (the event stays pending)
+    tool:
+      kind: python
+      input:
+        failure: "{{ check_finalize }}"
+      code: |
+        # @@INCLUDE failed.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: finalized
+    desc: The replayed finalize landed or is still owned by a live claim
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: done
+    desc: Nothing further for this run
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: end
+    tool:
+      kind: noop
