@@ -4,8 +4,10 @@
 # the authority: a checkout still `authorized` after the child returned was not
 # finalized (the child failed before or at the claim, or timed out). That is a
 # transient failure like any other: record payment_events/{id} pending and fail
-# the run (`finalize_failed`). Any other state means a finalize owns or settled
-# it (`booking` may be the SPA's concurrent finalize), so the record resolves.
+# the run (`finalize_failed`). `booking` (claimed, not settled) with a child
+# error is the same (the child crashed or timed out after its claim). `booking`
+# without one may be the SPA's concurrent finalize: an existing record stays
+# pending until a settled state. Any settled state resolves the record.
 CHILD_ERROR_STATUSES = ("error", "failed", "failure", "timeout", "cancelled", "canceled")
 
 
@@ -37,6 +39,22 @@ def _check():
         code = "finalize_failed" if child_error else "finalize_incomplete"
         message = "checkout %s still %s after the finalize child (%s)" % (cid, state, child_error or "no error")
         return _retry(dict(_err("webhook", code, message), **out), eid, code, message)
+    if state == "booking" and child_error:
+        # Claimed but not settled, and the child failed (crash, timeout after
+        # the claim): nothing else will settle it if the SPA is gone. Keep the
+        # record pending and fail the run; the replay re-runs finalize, whose
+        # stuck check moves it to needs_review after STUCK_BOOKING_MS.
+        code = "finalize_unsettled"
+        message = "checkout %s still booking after the finalize child failed (%s)" % (cid, child_error)
+        return _retry(dict(_err("webhook", code, message), **out), eid, code, message)
+    if state == "booking":
+        # A finalize (the SPA's, or this child within STUCK_BOOKING_MS) still
+        # owns the claim. Not a failure, but not settled either: a record a
+        # failed run left stays pending (no attempt counted) for the next
+        # replay; with no record (the usual case) this is a no-op.
+        _defer_pending(eid, "booking")
+        out["transition"] = "booking_in_progress"
+        return dict(_ok("webhook"), **out)
     _resolve_pending(eid, "finalized:%s" % state)
     return dict(_ok("webhook"), **out)
 

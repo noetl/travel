@@ -7,6 +7,7 @@
 HANDLED = ("payment_intent.amount_capturable_updated", "payment_intent.succeeded",
            "payment_intent.payment_failed", "payment_intent.canceled",
            "charge.refunded", "charge.dispute.created")
+FINALIZE_AGAIN_STATES = ("authorized", "booking")
 
 
 def _checkout_id_for(obj):
@@ -25,7 +26,10 @@ def _plan(etype, obj, state):
     if etype == "payment_intent.amount_capturable_updated":
         if state in ("created", "requires_payment", "payment_failed"):
             return ("created", "requires_payment", "payment_failed"), {"state": "authorized"}, True
-        return None, {}, state == "authorized"
+        # Already authorized, or claimed but not settled (`booking`): finalize
+        # again. Its CAS claim books once, and on a `booking` claim older than
+        # STUCK_BOOKING_MS it moves the checkout to needs_review (booking_stuck).
+        return None, {}, state in FINALIZE_AGAIN_STATES
     if etype == "payment_intent.succeeded":
         if state in ("created", "requires_payment", "payment_failed", "authorized"):
             return CLAIMABLE_STATES, {"state": "needs_review", "error": {
@@ -68,9 +72,11 @@ def _handle(eid):
         if eid in seen:
             out["transition"] = "duplicate"
             # A replay of a recorded capture event still finalizes a checkout
-            # left `authorized` (its first finalize child failed or never ran);
-            # finalize's own CAS claim makes that idempotent.
-            if _plan(etype, obj, doc.get("state"))[2] and doc.get("state") == "authorized":
+            # left `authorized` (its first finalize child failed or never ran)
+            # or `booking` (the child claimed, then crashed or timed out before
+            # settling: finalize's stuck check moves it to needs_review after
+            # STUCK_BOOKING_MS). finalize's own CAS claim makes that idempotent.
+            if _plan(etype, obj, doc.get("state"))[2]:
                 out["route"] = "finalize"
                 out["finalize_uid"] = _text(doc.get("uid"))
             return dict(_ok("webhook", doc), **out)
@@ -94,8 +100,9 @@ def _handle(eid):
 # ── failures: the gateway already acked, so Stripe will NOT redeliver ───────
 # A permanent failure (no/forged event id, a live event) is a normal result. A
 # transient one must not be: the event id is written to payment_events/{id}
-# (pending.py) and the run routes to `delivery_failed`, which ends it FAILED.
-# `replay_pending` (no id) takes the oldest pending record instead of a delivery.
+# (pending.py) and the run routes to `delivery_failed` / `replay_failed`, which
+# ends it FAILED. The entry blocks are webhook_main.py (one delivery or one
+# event id) and replay.py (the system-only muno/playbooks/payments-replay).
 def _permanent(exc):
     if exc.code in ("validation_error", "livemode_refused"):
         return True
@@ -103,23 +110,17 @@ def _permanent(exc):
     return exc.code.startswith("stripe_") and exc.status == 404
 
 
-_eid = _text(event_id)
-_replay = _truthy(globals().get("replay_pending"))
-try:
-    if _replay and not _eid:
-        _eid = _next_pending()
-    if _replay and not _eid:
-        result = dict(_ok("webhook"), transition="nothing_pending", route="done")
-    else:
-        result = _handle(_eid)
-except PaymentError as exc:
-    result = _err("webhook", exc.code, exc.message)
-    if not _permanent(exc):
-        _retry(result, _eid, exc.code, exc.message)
-except Exception as exc:
-    result = _retry(_err("webhook", "internal", type(exc).__name__), _eid, "internal", type(exc).__name__)
-result.setdefault("route", "done")
-result["replay"] = _replay
-if result["route"] == "done":
-    # A finalize route is resolved by `check_finalize` once the child landed.
-    _resolve_pending(_eid, result.get("transition") or result.get("error") or "done")
+def _deliver(eid):
+    try:
+        result = _handle(eid)
+    except PaymentError as exc:
+        result = _err("webhook", exc.code, exc.message)
+        if not _permanent(exc):
+            _retry(result, eid, exc.code, exc.message)
+    except Exception as exc:
+        result = _retry(_err("webhook", "internal", type(exc).__name__), eid, "internal", type(exc).__name__)
+    result.setdefault("route", "done")
+    if result["route"] == "done":
+        # A finalize route is resolved by `check_finalize` once the child landed.
+        _resolve_pending(eid, result.get("transition") or result.get("error") or "done")
+    return result

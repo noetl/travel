@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render playbooks/payments.yaml and playbooks/payments-webhook.yaml.
+"""Render playbooks/payments.yaml, payments-webhook.yaml and payments-replay.yaml.
 
 The payments steps share one Python core (Firestore CAS, the test-mode Stripe
 client, re-pricing, money). NoETL python steps can't import a shared module, so
@@ -16,7 +16,8 @@ import sys
 
 SRC = "playbooks/payments"
 OUT = {"payments.yaml.in": "playbooks/payments.yaml",
-       "payments-webhook.yaml.in": "playbooks/payments-webhook.yaml"}
+       "payments-webhook.yaml.in": "playbooks/payments-webhook.yaml",
+       "payments-replay.yaml.in": "playbooks/payments-replay.yaml"}
 MARK = re.compile(r"^(\s*)# @@INCLUDE ([^@]+)@@\s*$")
 
 

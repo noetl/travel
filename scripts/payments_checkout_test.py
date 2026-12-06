@@ -27,6 +27,7 @@ import yaml
 
 PAY = "playbooks/payments.yaml"
 HOOK = "playbooks/payments-webhook.yaml"
+REPLAY_PB = "playbooks/payments-replay.yaml"
 PROJECT = "shastaratech-noetl-prod"  # a constant in core.py, never an input
 FS_ROOT = "https://firestore.googleapis.com/v1/projects/%s/databases/(default)/documents/" % PROJECT
 ALICE, BOB = "auth0|alice", "auth0|bob"
@@ -51,6 +52,14 @@ SETTLE = PAY_STEPS["settle"]["tool"]["code"]
 HANDLE = HOOK_STEPS["handle_event"]["tool"]["code"]
 CHECK_FINALIZE = HOOK_STEPS["check_finalize"]["tool"]["code"]
 FINALIZE_FAILED = HOOK_STEPS["finalize_failed"]["tool"]["code"]
+REPLAY_STEPS = steps_of(REPLAY_PB)
+REPLAY_SHIPPED = REPLAY_STEPS["replay_next"]["tool"]["code"]
+REPLAY_CHECK = REPLAY_STEPS["check_finalize"]["tool"]["code"]
+# The scheduler principal the owner would add at go-live; the shipped constant
+# is empty, so the tests substitute it into the generated code.
+SCHEDULER = "replay-scheduler@clients"
+assert "REPLAY_SYSTEM_UIDS = ()" in REPLAY_SHIPPED
+REPLAY_CODE = REPLAY_SHIPPED.replace("REPLAY_SYSTEM_UIDS = ()", "REPLAY_SYSTEM_UIDS = (%r,)" % SCHEDULER)
 
 
 def enc(v):
@@ -128,6 +137,7 @@ class World:
         self.stripe_livemode = False
         self.callbacks = []
         self.fs_down = ""       # Firestore answers 503 for paths with this prefix
+        self.queries = []       # runQuery structuredQuery bodies
 
     # ── router ──
     def urlopen(self, req, timeout=None):
@@ -203,11 +213,17 @@ class World:
         q = json.loads(req.data)["structuredQuery"]
         coll = q["from"][0]["collectionId"]
         flt = q["where"]["fieldFilter"]
-        rows = []
+        self.queries.append(q)
+        hits = []
         for path, (fields, _n) in sorted(self.docs.items()):
             if path.rsplit("/", 1)[0] == coll and enc(fields.get(flt["field"]["fieldPath"])) == flt["value"]:
-                rows.append({"document": {"name": FS_ROOT + path,
-                                          "fields": {k: enc(v) for k, v in fields.items()}}})
+                hits.append((path, fields))
+        for order in reversed(q.get("orderBy", [])):
+            fp = order["field"]["fieldPath"]
+            hits.sort(key=(lambda h: h[0]) if fp == "__name__" else (lambda h, fp=fp: h[1].get(fp) or 0),
+                      reverse=order.get("direction") == "DESCENDING")
+        rows = [{"document": {"name": FS_ROOT + path, "fields": {k: enc(v) for k, v in fields.items()}}}
+                for path, fields in hits]
         return _resp(rows[:q.get("limit", 1000)] or [{"readTime": "now"}])
 
     def stripe(self, req, url, method):
@@ -358,7 +374,7 @@ check(PAY_STEPS["book_flight"]["tool"][0]["provider"]["path"] == "automation/age
       "bookings go through the registered Duffel / HotelBeds providers")
 check(HOOK_STEPS["finalize_checkout"]["tool"][0]["finalize"]["path"] == "muno/playbooks/payments",
       "the webhook finalizes through muno/playbooks/payments")
-all_text = "".join(open(p).read() for p in (PAY, HOOK, "playbooks/subscriptions/stripe-test.yaml"))
+all_text = "".join(open(p).read() for p in (PAY, HOOK, REPLAY_PB, "playbooks/subscriptions/stripe-test.yaml"))
 check(not re.search(r"(sk|rk|pk)_(test|live)_[A-Za-z0-9]{6,}|whsec_[A-Za-z0-9]{6,}", all_text),
       "no Stripe key or webhook secret value in the playbooks or the Subscription")
 
@@ -626,12 +642,20 @@ check(w.callbacks and w.callbacks[0]["request_id"] == "rq1" and w.callbacks[0]["
       "the gateway async callback carries the result")
 
 # ── webhook ────────────────────────────────────────────────────────────────
-def hook(world, event_id, replay_pending=False):
-    return exec_step(world, HANDLE, {"event_id": event_id, "replay_pending": replay_pending})
+def hook(world, event_id):
+    return exec_step(world, HANDLE, {"event_id": event_id})
+
+
+def replay(world, uid=SCHEDULER, code=None):
+    return exec_step(world, code or REPLAY_CODE, {"uid": uid})
 
 
 def check_fin(world, handled, child):
     return exec_step(world, CHECK_FINALIZE, {"handle": handled, "finalize_result": child})
+
+
+def replay_check(world, handled, child):
+    return exec_step(world, REPLAY_CHECK, {"handle": handled, "finalize_result": child})
 
 
 def raises(code, failure):
@@ -665,7 +689,10 @@ claim = run(w, action="finalize", checkout_id=cid)
 check(claim["route"] == "book_flight", "finalize books from authorized")
 check(run(w, action="finalize", checkout_id=cid)["route"] == "done", "a second finalize does not claim again")
 r = hook(w, "evt_cap001")
-check(r["transition"] == "duplicate" and r["route"] == "done", "redelivery once booking: a duplicate no-op")
+check(r["transition"] == "duplicate" and r["route"] == "finalize" and w.doc(cid)["events_seen"] == ["evt_cap001"],
+      "redelivery once booking: a duplicate (no write) that re-runs finalize (its stuck check owns a lost claim)")
+check(run(w, action="finalize", checkout_id=cid)["route"] == "done" and w.doc(cid)["state"] == "booking",
+      "that finalize does not claim or book again while the claim is fresh")
 
 # forged body: the gateway forwards a body claiming capture, Stripe says the event is a failure
 w = World()
@@ -770,15 +797,16 @@ check(r["route"] == "retry" and r["error"] == "conflict", "CAS conflicts exhaust
 check(not {k for k in w.docs if k.startswith("checkouts/") and "evt_cap004" in (w.docs[k][0].get("events_seen") or [])},
       "nothing marked seen while the event is still pending")
 
-# ── finalize child failure, then automatic replay (replay_pending) ──────────
+# ── finalize child failure, then automatic replay (payments-replay) ──────────
 check(HOOK_STEPS["finalize_checkout"]["tool"][0]["finalize"].get("return_result") is True,
       "the webhook awaits its finalize child (no fire-and-forget)")
 check([a.get("step") for a in HOOK_STEPS["finalize_checkout"]["next"]["arcs"]] == ["check_finalize"]
       and [a.get("step") for a in HOOK_STEPS["check_finalize"]["next"]["arcs"]] == ["finalize_failed", "finalized"],
       "finalize_checkout -> check_finalize -> finalize_failed | finalized")
-check("replay_pending" in HOOK_STEPS["handle_event"]["tool"]["input"]
-      and yaml.safe_load(open(HOOK))["workload"].get("replay_pending") is False,
-      "handle_event binds replay_pending (off by default)")
+check("replay_pending" not in HOOK_STEPS["handle_event"]["tool"]["input"]
+      and "replay_pending" not in yaml.safe_load(open(HOOK))["workload"]
+      and HANDLE.count("_next_pending(") == 1,  # only its definition (shared pending.py)
+      "the caller-callable webhook cannot drain payment_events (no replay_pending switch)")
 
 w = World()
 cid = create_flight(w)["checkout"]["checkout_id"]
@@ -786,7 +814,7 @@ w.hold("pi_1")
 event(w, "evt_cap005", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
 r = hook(w, "evt_cap005")
 check(r["route"] == "finalize" and w.doc(cid)["state"] == "authorized", "delivery: authorized, route finalize")
-check(hook(w, "", replay_pending=True)["transition"] == "nothing_pending", "replay_pending with nothing pending: a no-op")
+check(replay(w)["transition"] == "nothing_pending", "payments-replay with nothing pending: a no-op")
 c = check_fin(w, r, {"status": "error", "error": "timeout"})  # the child timed out / failed before its claim
 check(c["status"] == "error" and c["error"] == "finalize_failed" and c["route"] == "retry"
       and c["pending_recorded"] is True and c["state"] == "authorized",
@@ -801,20 +829,20 @@ c = check_fin(w, r, {"status": "ok"})  # child returned ok but never claimed (e.
 check(c["route"] == "retry" and c["error"] == "finalize_incomplete"
       and w.docs["payment_events/evt_cap005"][0]["attempts"] == 2,
       "an ok child that left the checkout authorized is still a failure (attempt 2)")
-# the scheduler's replay_pending run: picks the record, re-runs the handler, finalizes
-r = hook(w, "", replay_pending=True)
-check(r["replay"] is True and r["event_id"] == "evt_cap005" and r["transition"] == "duplicate"
+# the scheduler's payments-replay run: picks the record, re-runs the handler, finalizes
+r = replay(w)
+check(r["replayed"] == 1 and r["event_id"] == "evt_cap005" and r["transition"] == "duplicate"
       and r["route"] == "finalize" and r["finalize_uid"] == ALICE,
-      "replay_pending picks the pending event; the recorded capture routes to finalize again")
+      "payments-replay picks the pending event; the recorded capture routes to finalize again")
 check(w.docs["payment_events/evt_cap005"][0]["state"] == "pending", "still pending while the replayed finalize runs")
 claim, out = finalize_and_settle(w, cid, flight=ok_flight_envelope())
 check(out["checkout"]["state"] == "confirmed" and len(w.calls("POST", "/capture")) == 1,
       "the replayed finalize books and captures once")
-c = check_fin(w, r, out)
-check(c["route"] == "done" and c["state"] == "confirmed", "check_finalize: finalized")
+c = replay_check(w, r, out)
+check(c["route"] == "done" and c["state"] == "confirmed" and c["action"] == "replay", "check_finalize: finalized")
 rec = w.docs["payment_events/evt_cap005"][0]
 check(rec["state"] == "resolved" and rec["resolution"] == "finalized:confirmed", "the replay resolves the record")
-check(hook(w, "", replay_pending=True)["transition"] == "nothing_pending", "nothing left to replay")
+check(replay(w)["transition"] == "nothing_pending", "nothing left to replay")
 r = hook(w, "evt_cap005")
 check(r["transition"] == "duplicate" and r["route"] == "done", "a later redelivery is a plain duplicate")
 
@@ -840,9 +868,9 @@ c = check_fin(w, r, {})
 check(c["route"] == "retry" and c["error"] == "store_unavailable" and c["pending_recorded"] is True,
       "check_finalize cannot read the checkout: retry, recorded")
 w.fs_down = "payment_events"
-r = hook(w, "", replay_pending=True)
+r = replay(w)
 check(r["route"] == "retry" and r["error"] == "store_unavailable" and r["pending_recorded"] is False,
-      "replay_pending cannot query payment_events: the scheduled run fails visibly")
+      "payments-replay cannot query payment_events: the scheduled run fails visibly")
 w.fs_down = ""
 
 # ordering and the attempt cap
@@ -851,17 +879,136 @@ w.docs["payment_events/evt_old001"] = ({"event_id": "evt_old001", "state": "pend
 w.docs["payment_events/evt_new001"] = ({"event_id": "evt_new001", "state": "pending", "failed_at_ms": 200}, 0)
 w.docs["payment_events/evt_res001"] = ({"event_id": "evt_res001", "state": "resolved", "failed_at_ms": 1}, 0)
 w.stripe = lambda req, url, method: (_ for _ in ()).throw(_http_error(url, 503, {"error": {"message": "down"}}))
-r = hook(w, "", replay_pending=True)
-check(r["event_id"] == "evt_old001" and r["route"] == "retry", "replay_pending takes the least recently failed record")
-r = hook(w, "", replay_pending=True)
+r = replay(w)
+check(r["event_id"] == "evt_old001" and r["route"] == "retry", "payments-replay takes the least recently failed record")
+r = replay(w)
 check(r["event_id"] == "evt_new001", "a failed replay moves to the back of the queue")
 for _ in range(7):
-    hook(w, "evt_old001", replay_pending=True)
+    hook(w, "evt_old001")
 rec = w.docs["payment_events/evt_old001"][0]
 check(rec["state"] == "exhausted" and rec["attempts"] == 8, "after 8 failures a record is exhausted (ops alert)")
 w.docs["payment_events/evt_new001"][0]["failed_at_ms"] = 10 ** 15
-check(hook(w, "", replay_pending=True)["event_id"] == "evt_new001",
-      "replay_pending skips exhausted records")
+check(replay(w)["event_id"] == "evt_new001",
+      "payments-replay skips exhausted records")
+
+# the replay scan is ordered by failed_at_ms in Firestore: no starvation past the scan limit
+w = World()
+for i in range(60):  # 60 > REPLAY_SCAN_LIMIT; the oldest sorts LAST by document name
+    eid = "evt_zzz%03d" % i if i == 59 else "evt_aaa%03d" % i
+    w.docs["payment_events/" + eid] = ({"event_id": eid, "state": "pending",
+                                        "failed_at_ms": 5 if i == 59 else 1000 + i}, 0)
+w.stripe = lambda req, url, method: (_ for _ in ()).throw(_http_error(url, 503, {"error": {"message": "down"}}))
+r = replay(w)
+check(r["event_id"] == "evt_zzz059",
+      "payments-replay finds the least recently failed record even outside the first 50 by name")
+q = w.queries[-1]
+check(q["orderBy"][0]["field"]["fieldPath"] == "failed_at_ms" and q["orderBy"][0]["direction"] == "ASCENDING",
+      "the replay query orders by failed_at_ms (composite index state+failed_at_ms)")
+idx = json.load(open("firestore.indexes.json"))["indexes"]
+check(any(i["collectionGroup"] == "payment_events"
+          and [f["fieldPath"] for f in i["fields"]] == ["state", "failed_at_ms"] for i in idx),
+      "firestore.indexes.json declares the payment_events (state, failed_at_ms) index")
+
+# ── post-claim crash/timeout: the child claimed `booking`, then failed ──────
+w = World()
+cid = create_flight(w)["checkout"]["checkout_id"]
+w.hold("pi_1")
+event(w, "evt_cap008", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
+r = hook(w, "evt_cap008")
+claim = run(w, action="finalize", checkout_id=cid)  # the webhook's child claims...
+check(claim["route"] == "book_flight" and w.doc(cid)["state"] == "booking", "the finalize child claims the checkout")
+# ...then its worker dies / the 300s child timeout fires before settle
+c = check_fin(w, r, {"status": "error", "error": "timeout"})
+check(c["status"] == "error" and c["error"] == "finalize_unsettled" and c["route"] == "retry"
+      and c["state"] == "booking" and c["pending_recorded"] is True,
+      "child error after the claim: still booking -> route retry (run FAILED), not resolved")
+rec = w.docs["payment_events/evt_cap008"][0]
+check(rec["state"] == "pending" and rec["attempts"] == 1 and rec["error"]["code"] == "finalize_unsettled",
+      "the post-claim failure is persisted as pending")
+check("evt_cap008" in raises(FINALIZE_FAILED, c), "finalize_failed ends the run FAILED")
+# the next replay (claim still fresh): duplicate -> finalize -> still booking, kept pending, no attempt used
+r = replay(w)
+check(r["event_id"] == "evt_cap008" and r["transition"] == "duplicate" and r["route"] == "finalize"
+      and r["finalize_uid"] == ALICE,
+      "payments-replay routes a recorded capture event for a `booking` checkout to finalize again")
+child = run(w, uid=r["finalize_uid"], action="finalize", checkout_id=r["checkout_id"])
+check(child["route"] == "done" and w.doc(cid)["state"] == "booking" and not w.calls("POST", "/capture"),
+      "a fresh claim is not booked twice")
+c = replay_check(w, r, child)
+rec = w.docs["payment_events/evt_cap008"][0]
+check(c["route"] == "done" and c["transition"] == "booking_in_progress" and rec["state"] == "pending"
+      and rec["attempts"] == 1,
+      "still booking without a child error: the record stays pending (no attempt counted)")
+# ten minutes later the replayed finalize's stuck check moves it to needs_review, and the record resolves
+fields, n = w.docs["checkouts/" + cid]
+w.docs["checkouts/" + cid] = (dict(fields, claimed_at_ms=1), n)
+r = replay(w)
+check(r["event_id"] == "evt_cap008" and r["route"] == "finalize", "the stuck booking is replayed again")
+child = run(w, uid=r["finalize_uid"], action="finalize", checkout_id=r["checkout_id"])
+check(child["checkout"]["state"] == "needs_review" and child["checkout"]["error"]["code"] == "booking_stuck",
+      "finalize moves the stuck claim to needs_review (ops alert)")
+c = replay_check(w, r, child)
+rec = w.docs["payment_events/evt_cap008"][0]
+check(c["route"] == "done" and c["state"] == "needs_review" and rec["state"] == "resolved"
+      and rec["resolution"] == "finalized:needs_review",
+      "needs_review settles the record")
+check(replay(w)["transition"] == "nothing_pending", "nothing left after the stuck booking is handed to ops")
+# the same via a hand replay on the webhook itself
+w = World()
+cid = create_flight(w)["checkout"]["checkout_id"]
+w.hold("pi_1")
+event(w, "evt_cap009", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
+r = hook(w, "evt_cap009")
+run(w, action="finalize", checkout_id=cid)
+check_fin(w, r, {"status": "error", "error": "worker_lost"})
+r = hook(w, "evt_cap009")
+check(r["route"] == "finalize" and w.docs["payment_events/evt_cap009"][0]["state"] == "pending",
+      "webhook: a duplicate for a `booking` checkout re-runs finalize; the record stays pending")
+
+# ── payments-replay: system identity only, counts/ids only ──────────────────
+replay_pb = yaml.safe_load(open(REPLAY_PB))
+check(replay_pb["metadata"]["path"] == "muno/playbooks/payments-replay"
+      and set(replay_pb["workload"]) == {"uid"}
+      and set(REPLAY_STEPS["replay_next"]["tool"]["input"]) == {"uid"},
+      "payments-replay is its own playbook; its only input is the caller uid (no replay switch)")
+check(REPLAY_STEPS["finalize_checkout"]["tool"][0]["finalize"]["path"] == "muno/playbooks/payments"
+      and REPLAY_STEPS["finalize_checkout"]["tool"][0]["finalize"].get("return_result") is True
+      and REPLAY_STEPS["finalize_checkout"]["tool"][0]["finalize"]["timeout"]
+      >= PAY_STEPS["book_flight"]["tool"][0]["provider"]["timeout"] + 60
+      and [a.get("step") for a in REPLAY_STEPS["check_finalize"]["next"]["arcs"]] == ["finalize_failed", "finalized"]
+      and [a.get("step") for a in REPLAY_STEPS["replay_next"]["next"]["arcs"]]
+      == ["finalize_checkout", "replay_failed", "done"],
+      "payments-replay: replay_next -> finalize_checkout (awaited) -> check_finalize")
+
+w = World()
+cid = create_flight(w)["checkout"]["checkout_id"]
+w.hold("pi_1")
+event(w, "evt_cap010", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
+w.fs_down = "checkouts/"
+hook(w, "evt_cap010")
+w.fs_down = ""
+before = copy.deepcopy(w.docs)
+for who, code, label in ((ALICE, REPLAY_CODE, "an ordinary signed-in user"),
+                         ("", REPLAY_CODE, "an empty uid"), ("guest", REPLAY_CODE, "guest"),
+                         (SCHEDULER, REPLAY_SHIPPED, "anyone, while the shipped allowlist is empty")):
+    n_queries = len(w.queries)
+    r = replay(w, uid=who, code=code)
+    check(r["status"] == "error" and r["error"] == "forbidden" and r["route"] == "done"
+          and len(w.queries) == n_queries and w.docs == before,
+          "payments-replay refuses %s: forbidden, no scan, nothing changed" % label)
+r = replay(w)
+check(r["status"] == "ok" and r["event_id"] == "evt_cap010" and r["route"] == "finalize" and r["replayed"] == 1,
+      "the scheduler identity replays the pending event")
+leak = json.dumps(r)
+check(set(r) <= {"status", "schema", "final", "error", "event_id", "checkout_id", "state", "transition", "stage",
+                 "route", "retryable", "pending_recorded", "finalize_uid", "action", "replayed"}
+      and "checkout" not in r and "SFO to CDG" not in leak and "12345" not in leak and "123.45" not in leak,
+      "the replay result carries ids and counts only (no checkout view, title or amount)")
+_c, out = finalize_and_settle(w, cid, flight=ok_flight_envelope())
+c = replay_check(w, r, out)
+leak = json.dumps(c)
+check(c["state"] == "confirmed" and "checkout" not in c and "ABC123" not in leak and "SFO to CDG" not in leak,
+      "the replay's check_finalize result has no checkout view or provider reference")
 
 # the Firestore project cannot be steered by a caller binding
 w = World()

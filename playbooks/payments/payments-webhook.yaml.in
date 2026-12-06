@@ -10,7 +10,8 @@ metadata:
     Stripe-Signature (`verify.type: stripe_signature`).
 
     GENERATED FILE. Source: playbooks/payments/{payments-webhook.yaml.in,core.py,
-    webhook.py}; regenerate with `python3 scripts/build_payments_playbooks.py`.
+    pending.py,webhook.py,webhook_main.py,finalize_check.py,failed.py};
+    regenerate with `python3 scripts/build_payments_playbooks.py`.
 
     The body is trusted for its event `id` ONLY: the event is re-fetched from
     Stripe (GET /v1/events/{id}, test key), must be livemode:false, and is
@@ -32,18 +33,21 @@ metadata:
     written to payment_events/{event_id} (state pending) and the run ends
     FAILED at `delivery_failed`. The finalize child is awaited and checked the
     same way: a checkout still `authorized` after it (child error, timeout)
-    records the event pending and ends FAILED at `finalize_failed`.
+    records the event pending and ends FAILED at `finalize_failed`; so does a
+    checkout left `booking` when the child failed after its claim.
 
-    REPLAY. {"replay_pending": true} (no id) takes the least recently failed
-    pending record and runs it through the same path; a scheduler executes it
-    periodically (go-live checklist). {"id": "evt_..."} replays one event. The
-    handler is idempotent (events_seen) and a replay of an already-recorded
-    capture event routes to finalize again while the checkout is `authorized`.
-    After 8 failures a record goes to `exhausted` (ops alert).
+    REPLAY. {"id": "evt_..."} replays one known event by hand. Draining the
+    pending records is NOT done here: this playbook is reachable by any caller
+    the catalog lets execute it, so the scan lives in the system-only
+    muno/playbooks/payments-replay (generated from payments-replay.yaml.in),
+    which a scheduler runs. The handler is idempotent (events_seen), and a
+    replay of an already-recorded capture event routes to finalize again while
+    the checkout is `authorized` or `booking` (claimed but not settled; finalize
+    moves a claim older than 10 minutes to needs_review). After 8 failures a
+    record goes to `exhausted` (ops alert).
 
 workload:
   id: ""
-  replay_pending: false
 
 workflow:
   - step: start
@@ -61,9 +65,8 @@ workflow:
       kind: python
       input:
         event_id: "{{ workload.id | default('') }}"
-        replay_pending: "{{ workload.replay_pending | default(false) }}"
       code: |
-        # @@INCLUDE core.py pending.py webhook.py@@
+        # @@INCLUDE core.py pending.py webhook.py webhook_main.py@@
     next:
       spec: { mode: exclusive }
       arcs:
@@ -115,7 +118,7 @@ workflow:
         - step: check_finalize
 
   - step: check_finalize
-    desc: Re-read the checkout; still authorized means finalize failed (record pending, fail the run)
+    desc: Re-read the checkout; still authorized (or booking after a child error) means finalize failed (record pending, fail the run)
     tool:
       kind: python
       input:

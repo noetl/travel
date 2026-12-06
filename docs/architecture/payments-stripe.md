@@ -10,13 +10,13 @@ are wired but zero). Charged in the offer's currency.
 
 | Repo | Piece |
 |---|---|
-| noetl/travel (this repo) | `muno/playbooks/payments`, `muno/playbooks/payments-webhook`, Subscription `muno/subscriptions/stripe-test`, the `payments_checkout_mode` planner flag, the `payment_checkout` widget, `checkouts/**` rules |
+| noetl/travel (this repo) | `muno/playbooks/payments`, `muno/playbooks/payments-webhook`, `muno/playbooks/payments-replay` (system only), Subscription `muno/subscriptions/stripe-test`, the `payments_checkout_mode` planner flag, the `payment_checkout` widget, `checkouts/**` rules |
 | adiona/frontend | Payment Element checkout replacing the raw card fields |
 | noetl/ops | `automation/agents/mcp/stripe` (the reusable Stripe MCP agent; `payments.yaml` inlines the same client for latency) |
 | noetl/gateway + noetl/server | the `stripe_signature` ingress verify type |
 
-Sources: `playbooks/payments/{core,run,settle,webhook}.py` and `*.yaml.in`.
-`python3 scripts/build_payments_playbooks.py` renders the two playbooks; never
+Sources: `playbooks/payments/*.py` and `*.yaml.in`.
+`python3 scripts/build_payments_playbooks.py` renders the three playbooks; never
 edit their `code:` blocks by hand (`scripts/payments_build_sync_test.py`).
 
 ## Flow: authorize, book, then capture
@@ -130,30 +130,52 @@ normal result. Design (smallest one that fits the push ingress as built):
   booking and `settle`), then `check_finalize` re-reads the checkout. If it is still
   `authorized` (the child errored, timed out, or returned without claiming), the
   event is written to `payment_events` as pending (`finalize_failed` /
-  `finalize_incomplete`) and the run ends **FAILED** at `finalize_failed`. Any
-  other state counts as finalized and resolves the record. `booking` is included
-  because the SPA's own finalize may have claimed the checkout first.
-- **Automatic replay**: execute `muno/playbooks/payments-webhook` with
-  `{"replay_pending": true}` (no id). It takes the pending record that failed
-  longest ago (a Firestore `runQuery` on `state == pending`; no composite index
-  needed) and runs it through the same handler → finalize → check path. Each run
-  drains one record. A failure bumps `attempts` and `failed_at_ms`, so the record
+  `finalize_incomplete`) and the run ends **FAILED** at `finalize_failed`. A
+  checkout in `booking` (claimed, not settled) **with** a child error (the
+  worker died or the child timed out after its claim) is the same failure
+  (`finalize_unsettled`): the record stays pending, so a closed SPA cannot leave
+  an uncaptured hold that nothing revisits. `booking` **without** a child error
+  may be the SPA's own concurrent finalize: the run completes
+  (`booking_in_progress`), and a record left by an earlier failure stays pending
+  (its `failed_at_ms` is bumped, no attempt is counted). Only a settled state
+  (`confirmed`, `needs_review`, `booking_failed_released`, …) resolves it.
+- **Automatic replay** is a separate, **system-only** playbook,
+  `muno/playbooks/payments-replay` (source `payments-replay.yaml.in`, `replay.py`).
+  The caller-callable `payments-webhook` has no replay switch: a workload flag
+  there would let any caller trigger the service-account scan and finalize other
+  users' checkouts. `payments-replay` authorizes the caller by `uid`, which the
+  gateway overwrites with the session's verified Auth0 subject (the identity the
+  owner checks in `run.py` rely on), against the code constant
+  `REPLAY_SYSTEM_UIDS`. It ships **empty**, so every caller (including any
+  traveller) gets `error: forbidden` and nothing is read. Each run takes the
+  pending record that failed longest ago (Firestore `runQuery`
+  `state == pending ORDER BY failed_at_ms, __name__`, limit 50; the composite index
+  `payment_events (state, failed_at_ms)` is in `firestore.indexes.json`, so
+  records past the first 50 by name are not starved) and runs it through the
+  same handler → finalize → check path. Its results carry ids and counts only
+  (`event_id`, `checkout_id`, `state`, `transition`, `route`, `replayed`), never a
+  checkout view. A failure bumps `attempts` and `failed_at_ms`, so the record
   goes to the back of the queue. After 8 attempts it becomes `state: exhausted`
   and is no longer retried. With nothing pending, the run completes with
-  `transition: nothing_pending`. `{"id": "evt_…"}` replays one event by hand. The
-  handler is idempotent: a recorded event is a `duplicate`, and a duplicate
-  capture event for a checkout still `authorized` routes to `finalize` again (its
-  CAS claim books once). A record resolves (`state: resolved`, `resolution`) only
-  once its handler run or its finalize has landed.
+  `transition: nothing_pending`. `payments-webhook` with `{"id": "evt_…"}` still
+  replays one known event by hand. The handler is idempotent: a recorded event is
+  a `duplicate`, and a duplicate capture event for a checkout still `authorized`
+  **or `booking`** routes to `finalize` again (its CAS claim books once; a
+  `booking` claim older than 10 minutes goes to `needs_review` /
+  `booking_stuck`). A record resolves (`state: resolved`, `resolution`) only
+  once its checkout reaches a settled state.
 - If Firestore itself is down, the pending write fails too (`pending_recorded:
   false`); the FAILED execution and Stripe's own event log (`GET /v1/events`,
   30 days) are then the record to replay from.
 
-This repo has no scheduler. The schedule that calls `replay_pending` (a NoETL
-schedule or Subscription) is registered outside it and is a go-live requirement
-(checklist below). Tests: `scripts/payments_checkout_test.py` covers a
-failed finalization followed by a `replay_pending` run that books, captures once
-and resolves the record.
+This repo has no scheduler. The schedule that executes `payments-replay` (a
+NoETL schedule or Subscription) is registered outside it and is a go-live
+requirement (checklist below). Tests: `scripts/payments_checkout_test.py` covers
+a failed finalization followed by a replay run that books, captures once and
+resolves the record; a child that claims and then crashes (pending until
+`booking_stuck` moves it to `needs_review`); ordinary, empty and guest identities
+refused by `payments-replay`; the ids-only result; and the ordered scan past 50
+records.
 
 ## Refunds and cancellation (sketch)
 
@@ -204,15 +226,26 @@ Real test-card run (after the owner's go-live steps below):
    `stripe_webhook_test` (`{"secret": "whsec_…"}`).
 3. Release the gateway and server with `stripe_signature`, then register
    `playbooks/payments.yaml`, `playbooks/payments-webhook.yaml` and
-   `playbooks/subscriptions/stripe-test.yaml` (pin first, per AGENT-GUIDE §4).
+   `playbooks/subscriptions/stripe-test.yaml` (`payments-replay.yaml` in step 6) (pin first, per AGENT-GUIDE §4).
 4. Build adiona/frontend with `REACT_APP_STRIPE_PUBLISHABLE_KEY=pk_test_…`.
 5. Run the cards above with a QA account; trace each execution.
-6. **Before go-live**, register a schedule (or a timer Subscription) that executes
-   `muno/playbooks/payments-webhook` with `{"replay_pending": true}`, for example
-   every 2 minutes. Each run drains one pending event. Without this schedule, a
-   failed webhook or finalize leaves the checkout `authorized` until someone
-   replays it by hand.
-7. Alert on FAILED `payments-webhook` executions (they include
+6. **Before go-live**, set up the replay:
+   - deploy the composite index `payment_events (state ASC, failed_at_ms ASC)`
+     from `firestore.indexes.json` (without it every replay run fails at the
+     query, visibly, with `store_unavailable`);
+   - create a dedicated scheduler identity (for example an Auth0
+     machine-to-machine client; never a traveller account), add its verified
+     subject to `REPLAY_SYSTEM_UIDS` in `playbooks/payments/replay.py`, re-render,
+     and register `playbooks/payments-replay.yaml`;
+   - register a schedule (or a timer Subscription) that executes
+     `muno/playbooks/payments-replay` **through the gateway as that identity**
+     (so `uid` is the verified subject), for example every 2 minutes. Each run
+     drains one pending event. Do not expose this path to the SPA. A direct NoETL
+     execution (bypassing the gateway) can set any `uid`, as for every payments
+     playbook, so NoETL's execute API must stay operator-only.
+   Without this schedule, a failed webhook or finalize leaves the checkout
+   `authorized` (or `booking`) until someone replays it by hand.
+7. Alert on FAILED `payments-webhook` and `payments-replay` executions (they include
    `pending_recorded=false` failures, which have no record to replay), on
    `payment_events` records with `state: exhausted`, and on checkouts
    in `needs_review` (any `error.code`, including `provider_outcome_unknown`,

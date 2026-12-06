@@ -10,7 +10,8 @@ metadata:
     Stripe-Signature (`verify.type: stripe_signature`).
 
     GENERATED FILE. Source: playbooks/payments/{payments-webhook.yaml.in,core.py,
-    webhook.py}; regenerate with `python3 scripts/build_payments_playbooks.py`.
+    pending.py,webhook.py,webhook_main.py,finalize_check.py,failed.py};
+    regenerate with `python3 scripts/build_payments_playbooks.py`.
 
     The body is trusted for its event `id` ONLY: the event is re-fetched from
     Stripe (GET /v1/events/{id}, test key), must be livemode:false, and is
@@ -32,18 +33,21 @@ metadata:
     written to payment_events/{event_id} (state pending) and the run ends
     FAILED at `delivery_failed`. The finalize child is awaited and checked the
     same way: a checkout still `authorized` after it (child error, timeout)
-    records the event pending and ends FAILED at `finalize_failed`.
+    records the event pending and ends FAILED at `finalize_failed`; so does a
+    checkout left `booking` when the child failed after its claim.
 
-    REPLAY. {"replay_pending": true} (no id) takes the least recently failed
-    pending record and runs it through the same path; a scheduler executes it
-    periodically (go-live checklist). {"id": "evt_..."} replays one event. The
-    handler is idempotent (events_seen) and a replay of an already-recorded
-    capture event routes to finalize again while the checkout is `authorized`.
-    After 8 failures a record goes to `exhausted` (ops alert).
+    REPLAY. {"id": "evt_..."} replays one known event by hand. Draining the
+    pending records is NOT done here: this playbook is reachable by any caller
+    the catalog lets execute it, so the scan lives in the system-only
+    muno/playbooks/payments-replay (generated from payments-replay.yaml.in),
+    which a scheduler runs. The handler is idempotent (events_seen), and a
+    replay of an already-recorded capture event routes to finalize again while
+    the checkout is `authorized` or `booking` (claimed but not settled; finalize
+    moves a claim older than 10 minutes to needs_review). After 8 failures a
+    record goes to `exhausted` (ops alert).
 
 workload:
   id: ""
-  replay_pending: false
 
 workflow:
   - step: start
@@ -61,7 +65,6 @@ workflow:
       kind: python
       input:
         event_id: "{{ workload.id | default('') }}"
-        replay_pending: "{{ workload.replay_pending | default(false) }}"
       code: |
         # ── muno payments core (generated into every payments python step) ──────────
         # SOURCE OF TRUTH: playbooks/payments/core.py. scripts/build_payments_playbooks.py
@@ -590,18 +593,14 @@ workflow:
         # ── payment_events/{event_id}: webhook deliveries pending replay ────────────
         # The gateway acks a Stripe delivery once forwarded, so Stripe never redelivers.
         # Any transient failure (handler or finalize child) writes the event id here as
-        # `pending`; `replay_pending` (a scheduler-driven execution of this playbook)
-        # picks the least recently failed one and runs it through the same idempotent
+        # `pending`; muno/playbooks/payments-replay (a scheduler-driven, system-only
+        # playbook) picks the least recently failed one and runs it through the same idempotent
         # path. After MAX_REPLAY_ATTEMPTS failures the record goes to `exhausted` (an
         # ops alert, see docs/architecture/payments-stripe.md) so it stops being retried.
         EVENT_ID_RE = re.compile(r"^evt_[A-Za-z0-9]{6,128}$")
         PENDING_EVENTS = "payment_events/"
         MAX_REPLAY_ATTEMPTS = 8
         REPLAY_SCAN_LIMIT = 50
-
-
-        def _truthy(value):
-            return value is True or _text(value).lower() in ("true", "1", "yes", "on")
 
 
         def _record_pending(eid, code, message):
@@ -641,12 +640,18 @@ workflow:
 
 
         def _next_pending():
-            # The pending record that failed longest ago ("" when none). A single-field
-            # equality filter needs no composite index; ordering is done here.
+            # The pending record that failed longest ago ("" when none). Firestore
+            # orders the scan (state == pending ORDER BY failed_at_ms), so records past
+            # the first REPLAY_SCAN_LIMIT are never starved by document-name order.
+            # Needs the composite index payment_events (state ASC, failed_at_ms ASC) in
+            # firestore.indexes.json; without it the query fails (store_unavailable)
+            # and the replay run ends FAILED, it never silently skips records.
             query = {"structuredQuery": {
                 "from": [{"collectionId": PENDING_EVENTS.rstrip("/")}],
                 "where": {"fieldFilter": {"field": {"fieldPath": "state"}, "op": "EQUAL",
                                           "value": {"stringValue": "pending"}}},
+                "orderBy": [{"field": {"fieldPath": "failed_at_ms"}, "direction": "ASCENDING"},
+                            {"field": {"fieldPath": "__name__"}, "direction": "ASCENDING"}],
                 "limit": REPLAY_SCAN_LIMIT}}
             req = urllib.request.Request(_fs_root().rstrip("/") + ":runQuery", data=json.dumps(query).encode("utf-8"),
                                          headers={"Authorization": "Bearer " + _metadata_token(),
@@ -658,6 +663,7 @@ workflow:
                 raise PaymentError("store_unavailable", "Firestore query failed (%s)" % exc.code)
             except Exception as exc:
                 raise PaymentError("store_unavailable", "Firestore query failed (%s)" % type(exc).__name__)
+            # Re-checked here too (a malformed row is skipped, not replayed).
             best = None
             for row in _as_list(rows):
                 doc = _as_dict(_as_dict(row).get("document"))
@@ -669,6 +675,22 @@ workflow:
                 if best is None or key < best:
                     best = key
             return best[1] if best else ""
+
+
+        def _defer_pending(eid, note):
+            # Keep an existing record pending without counting an attempt: its event is
+            # waiting on a claimed (`booking`) checkout, not failing. Bumping
+            # failed_at_ms moves it to the back of the replay queue. No record (the
+            # usual case: nothing failed) is a 404 and ignored.
+            if not EVENT_ID_RE.match(eid):
+                return
+            try:
+                _fs_call("PATCH", PENDING_EVENTS + eid,
+                         query=[("currentDocument.exists", "true"), ("updateMask.fieldPaths", "failed_at_ms"),
+                                ("updateMask.fieldPaths", "waiting")],
+                         body={"fields": {"failed_at_ms": _fs_encode(_now_ms()), "waiting": _fs_encode(_text(note)[:100])}})
+            except Exception:
+                pass
 
 
         def _retry(result, eid, code, message):
@@ -684,6 +706,7 @@ workflow:
         HANDLED = ("payment_intent.amount_capturable_updated", "payment_intent.succeeded",
                    "payment_intent.payment_failed", "payment_intent.canceled",
                    "charge.refunded", "charge.dispute.created")
+        FINALIZE_AGAIN_STATES = ("authorized", "booking")
 
 
         def _checkout_id_for(obj):
@@ -702,7 +725,10 @@ workflow:
             if etype == "payment_intent.amount_capturable_updated":
                 if state in ("created", "requires_payment", "payment_failed"):
                     return ("created", "requires_payment", "payment_failed"), {"state": "authorized"}, True
-                return None, {}, state == "authorized"
+                # Already authorized, or claimed but not settled (`booking`): finalize
+                # again. Its CAS claim books once, and on a `booking` claim older than
+                # STUCK_BOOKING_MS it moves the checkout to needs_review (booking_stuck).
+                return None, {}, state in FINALIZE_AGAIN_STATES
             if etype == "payment_intent.succeeded":
                 if state in ("created", "requires_payment", "payment_failed", "authorized"):
                     return CLAIMABLE_STATES, {"state": "needs_review", "error": {
@@ -745,9 +771,11 @@ workflow:
                 if eid in seen:
                     out["transition"] = "duplicate"
                     # A replay of a recorded capture event still finalizes a checkout
-                    # left `authorized` (its first finalize child failed or never ran);
-                    # finalize's own CAS claim makes that idempotent.
-                    if _plan(etype, obj, doc.get("state"))[2] and doc.get("state") == "authorized":
+                    # left `authorized` (its first finalize child failed or never ran)
+                    # or `booking` (the child claimed, then crashed or timed out before
+                    # settling: finalize's stuck check moves it to needs_review after
+                    # STUCK_BOOKING_MS). finalize's own CAS claim makes that idempotent.
+                    if _plan(etype, obj, doc.get("state"))[2]:
                         out["route"] = "finalize"
                         out["finalize_uid"] = _text(doc.get("uid"))
                     return dict(_ok("webhook", doc), **out)
@@ -771,8 +799,9 @@ workflow:
         # ── failures: the gateway already acked, so Stripe will NOT redeliver ───────
         # A permanent failure (no/forged event id, a live event) is a normal result. A
         # transient one must not be: the event id is written to payment_events/{id}
-        # (pending.py) and the run routes to `delivery_failed`, which ends it FAILED.
-        # `replay_pending` (no id) takes the oldest pending record instead of a delivery.
+        # (pending.py) and the run routes to `delivery_failed` / `replay_failed`, which
+        # ends it FAILED. The entry blocks are webhook_main.py (one delivery or one
+        # event id) and replay.py (the system-only muno/playbooks/payments-replay).
         def _permanent(exc):
             if exc.code in ("validation_error", "livemode_refused"):
                 return True
@@ -780,26 +809,25 @@ workflow:
             return exc.code.startswith("stripe_") and exc.status == 404
 
 
-        _eid = _text(event_id)
-        _replay = _truthy(globals().get("replay_pending"))
-        try:
-            if _replay and not _eid:
-                _eid = _next_pending()
-            if _replay and not _eid:
-                result = dict(_ok("webhook"), transition="nothing_pending", route="done")
-            else:
-                result = _handle(_eid)
-        except PaymentError as exc:
-            result = _err("webhook", exc.code, exc.message)
-            if not _permanent(exc):
-                _retry(result, _eid, exc.code, exc.message)
-        except Exception as exc:
-            result = _retry(_err("webhook", "internal", type(exc).__name__), _eid, "internal", type(exc).__name__)
-        result.setdefault("route", "done")
-        result["replay"] = _replay
-        if result["route"] == "done":
-            # A finalize route is resolved by `check_finalize` once the child landed.
-            _resolve_pending(_eid, result.get("transition") or result.get("error") or "done")
+        def _deliver(eid):
+            try:
+                result = _handle(eid)
+            except PaymentError as exc:
+                result = _err("webhook", exc.code, exc.message)
+                if not _permanent(exc):
+                    _retry(result, eid, exc.code, exc.message)
+            except Exception as exc:
+                result = _retry(_err("webhook", "internal", type(exc).__name__), eid, "internal", type(exc).__name__)
+            result.setdefault("route", "done")
+            if result["route"] == "done":
+                # A finalize route is resolved by `check_finalize` once the child landed.
+                _resolve_pending(eid, result.get("transition") or result.get("error") or "done")
+            return result
+        # ── step `handle_event` (payments-webhook): entry ───────────────────────────
+        # One verified delivery, or a hand replay of one known event id. Draining
+        # payment_events is NOT reachable from this caller-callable playbook: that is
+        # muno/playbooks/payments-replay (replay.py), restricted to the scheduler.
+        result = _deliver(_text(event_id))
     next:
       spec: { mode: exclusive }
       arcs:
@@ -819,7 +847,7 @@ workflow:
         # ── steps `delivery_failed` / `finalize_failed` (payments-webhook) ──────────
         # The delivery was already acked, so Stripe will not retry: end the run FAILED
         # so it is visible, and leave payment_events/{event_id} pending for
-        # `replay_pending` (docs/architecture/payments-stripe.md, Webhook failures).
+        # muno/playbooks/payments-replay (docs/architecture/payments-stripe.md, Webhook failures).
         import json
         _f = failure if isinstance(failure, dict) else {}
         if isinstance(failure, str):
@@ -827,7 +855,7 @@ workflow:
                 _f = json.loads(failure)
             except Exception:
                 _f = {}
-        raise RuntimeError("stripe webhook %s not handled at %s (%s, pending_recorded=%s); replay_pending retries it"
+        raise RuntimeError("stripe webhook %s not handled at %s (%s, pending_recorded=%s); payments-replay retries it"
                            % (_f.get("event_id"), _f.get("stage") or "handle", _f.get("error"), _f.get("pending_recorded")))
     next:
       spec: { mode: exclusive }
@@ -863,7 +891,7 @@ workflow:
         - step: check_finalize
 
   - step: check_finalize
-    desc: Re-read the checkout; still authorized means finalize failed (record pending, fail the run)
+    desc: Re-read the checkout; still authorized (or booking after a child error) means finalize failed (record pending, fail the run)
     tool:
       kind: python
       input:
@@ -1397,18 +1425,14 @@ workflow:
         # ── payment_events/{event_id}: webhook deliveries pending replay ────────────
         # The gateway acks a Stripe delivery once forwarded, so Stripe never redelivers.
         # Any transient failure (handler or finalize child) writes the event id here as
-        # `pending`; `replay_pending` (a scheduler-driven execution of this playbook)
-        # picks the least recently failed one and runs it through the same idempotent
+        # `pending`; muno/playbooks/payments-replay (a scheduler-driven, system-only
+        # playbook) picks the least recently failed one and runs it through the same idempotent
         # path. After MAX_REPLAY_ATTEMPTS failures the record goes to `exhausted` (an
         # ops alert, see docs/architecture/payments-stripe.md) so it stops being retried.
         EVENT_ID_RE = re.compile(r"^evt_[A-Za-z0-9]{6,128}$")
         PENDING_EVENTS = "payment_events/"
         MAX_REPLAY_ATTEMPTS = 8
         REPLAY_SCAN_LIMIT = 50
-
-
-        def _truthy(value):
-            return value is True or _text(value).lower() in ("true", "1", "yes", "on")
 
 
         def _record_pending(eid, code, message):
@@ -1448,12 +1472,18 @@ workflow:
 
 
         def _next_pending():
-            # The pending record that failed longest ago ("" when none). A single-field
-            # equality filter needs no composite index; ordering is done here.
+            # The pending record that failed longest ago ("" when none). Firestore
+            # orders the scan (state == pending ORDER BY failed_at_ms), so records past
+            # the first REPLAY_SCAN_LIMIT are never starved by document-name order.
+            # Needs the composite index payment_events (state ASC, failed_at_ms ASC) in
+            # firestore.indexes.json; without it the query fails (store_unavailable)
+            # and the replay run ends FAILED, it never silently skips records.
             query = {"structuredQuery": {
                 "from": [{"collectionId": PENDING_EVENTS.rstrip("/")}],
                 "where": {"fieldFilter": {"field": {"fieldPath": "state"}, "op": "EQUAL",
                                           "value": {"stringValue": "pending"}}},
+                "orderBy": [{"field": {"fieldPath": "failed_at_ms"}, "direction": "ASCENDING"},
+                            {"field": {"fieldPath": "__name__"}, "direction": "ASCENDING"}],
                 "limit": REPLAY_SCAN_LIMIT}}
             req = urllib.request.Request(_fs_root().rstrip("/") + ":runQuery", data=json.dumps(query).encode("utf-8"),
                                          headers={"Authorization": "Bearer " + _metadata_token(),
@@ -1465,6 +1495,7 @@ workflow:
                 raise PaymentError("store_unavailable", "Firestore query failed (%s)" % exc.code)
             except Exception as exc:
                 raise PaymentError("store_unavailable", "Firestore query failed (%s)" % type(exc).__name__)
+            # Re-checked here too (a malformed row is skipped, not replayed).
             best = None
             for row in _as_list(rows):
                 doc = _as_dict(_as_dict(row).get("document"))
@@ -1478,6 +1509,22 @@ workflow:
             return best[1] if best else ""
 
 
+        def _defer_pending(eid, note):
+            # Keep an existing record pending without counting an attempt: its event is
+            # waiting on a claimed (`booking`) checkout, not failing. Bumping
+            # failed_at_ms moves it to the back of the replay queue. No record (the
+            # usual case: nothing failed) is a 404 and ignored.
+            if not EVENT_ID_RE.match(eid):
+                return
+            try:
+                _fs_call("PATCH", PENDING_EVENTS + eid,
+                         query=[("currentDocument.exists", "true"), ("updateMask.fieldPaths", "failed_at_ms"),
+                                ("updateMask.fieldPaths", "waiting")],
+                         body={"fields": {"failed_at_ms": _fs_encode(_now_ms()), "waiting": _fs_encode(_text(note)[:100])}})
+            except Exception:
+                pass
+
+
         def _retry(result, eid, code, message):
             result.update(route="retry", retryable=True, event_id=eid,
                           pending_recorded=_record_pending(eid, code, message))
@@ -1488,8 +1535,10 @@ workflow:
         # the authority: a checkout still `authorized` after the child returned was not
         # finalized (the child failed before or at the claim, or timed out). That is a
         # transient failure like any other: record payment_events/{id} pending and fail
-        # the run (`finalize_failed`). Any other state means a finalize owns or settled
-        # it (`booking` may be the SPA's concurrent finalize), so the record resolves.
+        # the run (`finalize_failed`). `booking` (claimed, not settled) with a child
+        # error is the same (the child crashed or timed out after its claim). `booking`
+        # without one may be the SPA's concurrent finalize: an existing record stays
+        # pending until a settled state. Any settled state resolves the record.
         CHILD_ERROR_STATUSES = ("error", "failed", "failure", "timeout", "cancelled", "canceled")
 
 
@@ -1521,6 +1570,22 @@ workflow:
                 code = "finalize_failed" if child_error else "finalize_incomplete"
                 message = "checkout %s still %s after the finalize child (%s)" % (cid, state, child_error or "no error")
                 return _retry(dict(_err("webhook", code, message), **out), eid, code, message)
+            if state == "booking" and child_error:
+                # Claimed but not settled, and the child failed (crash, timeout after
+                # the claim): nothing else will settle it if the SPA is gone. Keep the
+                # record pending and fail the run; the replay re-runs finalize, whose
+                # stuck check moves it to needs_review after STUCK_BOOKING_MS.
+                code = "finalize_unsettled"
+                message = "checkout %s still booking after the finalize child failed (%s)" % (cid, child_error)
+                return _retry(dict(_err("webhook", code, message), **out), eid, code, message)
+            if state == "booking":
+                # A finalize (the SPA's, or this child within STUCK_BOOKING_MS) still
+                # owns the claim. Not a failure, but not settled either: a record a
+                # failed run left stays pending (no attempt counted) for the next
+                # replay; with no record (the usual case) this is a no-op.
+                _defer_pending(eid, "booking")
+                out["transition"] = "booking_in_progress"
+                return dict(_ok("webhook"), **out)
             _resolve_pending(eid, "finalized:%s" % state)
             return dict(_ok("webhook"), **out)
 
@@ -1553,7 +1618,7 @@ workflow:
         # ── steps `delivery_failed` / `finalize_failed` (payments-webhook) ──────────
         # The delivery was already acked, so Stripe will not retry: end the run FAILED
         # so it is visible, and leave payment_events/{event_id} pending for
-        # `replay_pending` (docs/architecture/payments-stripe.md, Webhook failures).
+        # muno/playbooks/payments-replay (docs/architecture/payments-stripe.md, Webhook failures).
         import json
         _f = failure if isinstance(failure, dict) else {}
         if isinstance(failure, str):
@@ -1561,7 +1626,7 @@ workflow:
                 _f = json.loads(failure)
             except Exception:
                 _f = {}
-        raise RuntimeError("stripe webhook %s not handled at %s (%s, pending_recorded=%s); replay_pending retries it"
+        raise RuntimeError("stripe webhook %s not handled at %s (%s, pending_recorded=%s); payments-replay retries it"
                            % (_f.get("event_id"), _f.get("stage") or "handle", _f.get("error"), _f.get("pending_recorded")))
     next:
       spec: { mode: exclusive }
