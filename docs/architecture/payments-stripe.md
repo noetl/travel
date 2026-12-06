@@ -125,19 +125,35 @@ normal result. Design (smallest one that fits the push ingress as built):
   result carries `route: retry`, `retryable: true`, `pending_recorded`, and the run
   goes to `delivery_failed`, which raises so the execution ends **FAILED** (visible
   in execution traces and alerting). Nothing is added to `events_seen`.
-- **Replay** = execute `muno/playbooks/payments-webhook` with `{"id": "evt_…"}`
-  for each pending record (or each FAILED execution). The handler is idempotent:
-  a recorded event is a `duplicate`, and a duplicate capture event for a checkout
-  still `authorized` routes to `finalize` again (its CAS claim books once). A
-  successful run marks the record `state: resolved`.
+- **Finalize failures** are handled the same way. The `finalize_checkout` child is
+  awaited (`return_result`, 300s timeout, which covers `run`, the 180s provider
+  booking and `settle`), then `check_finalize` re-reads the checkout. If it is still
+  `authorized` (the child errored, timed out, or returned without claiming), the
+  event is written to `payment_events` as pending (`finalize_failed` /
+  `finalize_incomplete`) and the run ends **FAILED** at `finalize_failed`. Any
+  other state counts as finalized and resolves the record. `booking` is included
+  because the SPA's own finalize may have claimed the checkout first.
+- **Automatic replay**: execute `muno/playbooks/payments-webhook` with
+  `{"replay_pending": true}` (no id). It takes the pending record that failed
+  longest ago (a Firestore `runQuery` on `state == pending`; no composite index
+  needed) and runs it through the same handler → finalize → check path. Each run
+  drains one record. A failure bumps `attempts` and `failed_at_ms`, so the record
+  goes to the back of the queue. After 8 attempts it becomes `state: exhausted`
+  and is no longer retried. With nothing pending, the run completes with
+  `transition: nothing_pending`. `{"id": "evt_…"}` replays one event by hand. The
+  handler is idempotent: a recorded event is a `duplicate`, and a duplicate
+  capture event for a checkout still `authorized` routes to `finalize` again (its
+  CAS claim books once). A record resolves (`state: resolved`, `resolution`) only
+  once its handler run or its finalize has landed.
 - If Firestore itself is down, the pending write fails too (`pending_recorded:
   false`); the FAILED execution and Stripe's own event log (`GET /v1/events`,
   30 days) are then the record to replay from.
 
-An automated sweep of `payment_events` (a scheduled replay) is not built: there is
-no scheduler in this repo yet. Until it exists, replaying pending events is an ops
-step and part of the go-live checklist. The `finalize_checkout` child timeout is
-300s, which covers `run`, the 180s provider booking and `settle`.
+This repo has no scheduler. The schedule that calls `replay_pending` (a NoETL
+schedule or Subscription) is registered outside it and is a go-live requirement
+(checklist below). Tests: `scripts/payments_checkout_test.py` covers a
+failed finalization followed by a `replay_pending` run that books, captures once
+and resolves the record.
 
 ## Refunds and cancellation (sketch)
 
@@ -191,7 +207,19 @@ Real test-card run (after the owner's go-live steps below):
    `playbooks/subscriptions/stripe-test.yaml` (pin first, per AGENT-GUIDE §4).
 4. Build adiona/frontend with `REACT_APP_STRIPE_PUBLISHABLE_KEY=pk_test_…`.
 5. Run the cards above with a QA account; trace each execution.
-6. Decide who replays `payment_events/*` with `state: pending` (and FAILED
-   `payments-webhook` executions) and how often, until a scheduled sweep exists.
+6. **Before go-live**, register a schedule (or a timer Subscription) that executes
+   `muno/playbooks/payments-webhook` with `{"replay_pending": true}`, for example
+   every 2 minutes. Each run drains one pending event. Without this schedule, a
+   failed webhook or finalize leaves the checkout `authorized` until someone
+   replays it by hand.
+7. Alert on FAILED `payments-webhook` executions (they include
+   `pending_recorded=false` failures, which have no record to replay), on
+   `payment_events` records with `state: exhausted`, and on checkouts
+   in `needs_review` (any `error.code`, including `provider_outcome_unknown`,
+   `capture_failed`, `booking_stuck` and `release_failed`). `needs_review` keeps
+   the card hold, and card authorisations expire after about **7 days**, so ops
+   must reconcile each one (capture or cancel) well inside that window. Set the
+   alert to page within a day. Otherwise the hold lapses on a booking that may
+   already have been made.
 
 Live keys and real money are out of scope and remain the owner's decision.

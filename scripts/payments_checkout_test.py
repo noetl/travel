@@ -49,6 +49,8 @@ RUN = PAY_STEPS["run"]["tool"]["code"]
 DELIVERY_FAILED = HOOK_STEPS["delivery_failed"]["tool"]["code"]
 SETTLE = PAY_STEPS["settle"]["tool"]["code"]
 HANDLE = HOOK_STEPS["handle_event"]["tool"]["code"]
+CHECK_FINALIZE = HOOK_STEPS["check_finalize"]["tool"]["code"]
+FINALIZE_FAILED = HOOK_STEPS["finalize_failed"]["tool"]["code"]
 
 
 def enc(v):
@@ -138,6 +140,8 @@ class World:
             if name not in self.secrets:
                 raise _http_error(url, 404, {})
             return _resp({"payload": {"data": base64.b64encode(self.secrets[name].encode()).decode()}})
+        if url == FS_ROOT.rstrip("/") + ":runQuery":
+            return self.run_query(req)
         if url.startswith(FS_ROOT):
             return self.firestore(req, url, method)
         if url.startswith("https://api.stripe.com/"):
@@ -192,6 +196,19 @@ class World:
         self.n += 1
         self.docs[path] = (fields, self.n)
         return _resp({"updateTime": "ut%d" % self.n})
+
+    def run_query(self, req):
+        if self.fs_down:
+            raise _http_error(req.full_url, 503, {})
+        q = json.loads(req.data)["structuredQuery"]
+        coll = q["from"][0]["collectionId"]
+        flt = q["where"]["fieldFilter"]
+        rows = []
+        for path, (fields, _n) in sorted(self.docs.items()):
+            if path.rsplit("/", 1)[0] == coll and enc(fields.get(flt["field"]["fieldPath"])) == flt["value"]:
+                rows.append({"document": {"name": FS_ROOT + path,
+                                          "fields": {k: enc(v) for k, v in fields.items()}}})
+        return _resp(rows[:q.get("limit", 1000)] or [{"readTime": "now"}])
 
     def stripe(self, req, url, method):
         auth = req.headers.get("Authorization")
@@ -609,8 +626,20 @@ check(w.callbacks and w.callbacks[0]["request_id"] == "rq1" and w.callbacks[0]["
       "the gateway async callback carries the result")
 
 # ── webhook ────────────────────────────────────────────────────────────────
-def hook(world, event_id):
-    return exec_step(world, HANDLE, {"event_id": event_id})
+def hook(world, event_id, replay_pending=False):
+    return exec_step(world, HANDLE, {"event_id": event_id, "replay_pending": replay_pending})
+
+
+def check_fin(world, handled, child):
+    return exec_step(world, CHECK_FINALIZE, {"handle": handled, "finalize_result": child})
+
+
+def raises(code, failure):
+    try:
+        exec(compile(code, "<failed>", "exec"), {"failure": failure})
+    except RuntimeError as exc:
+        return str(exc)
+    return ""
 
 
 def event(world, eid, etype, obj, livemode=False):
@@ -712,12 +741,17 @@ w.fs_down = ""
 r = hook(w, "evt_cap003")  # the replay
 check(r["transition"] == "requires_payment->authorized" and r["route"] == "finalize",
       "replay after recovery: authorized, then finalize")
-check(w.docs["payment_events/evt_cap003"][0]["state"] == "resolved", "a successful replay resolves the pending record")
+check(w.docs["payment_events/evt_cap003"][0]["state"] == "pending",
+      "a replay routed to finalize stays pending until check_finalize sees the checkout finalized")
 r = hook(w, "evt_cap003")
 check(r["transition"] == "duplicate" and r["route"] == "finalize",
       "replaying a recorded capture event while still authorized routes to finalize again")
 claim, out = finalize_and_settle(w, cid, flight=ok_flight_envelope())
 check(out["checkout"]["state"] == "confirmed", "the replayed finalize books and captures")
+c = check_fin(w, r, out)
+check(c["route"] == "done" and c["state"] == "confirmed"
+      and w.docs["payment_events/evt_cap003"][0]["state"] == "resolved",
+      "check_finalize after a landed finalize resolves the pending record")
 check(hook(w, "evt_cap003")["route"] == "done", "after confirmed, a replay is a plain duplicate")
 
 w = World()
@@ -735,6 +769,99 @@ r = hook(w, "evt_cap004")
 check(r["route"] == "retry" and r["error"] == "conflict", "CAS conflicts exhausted: retry, not a normal result")
 check(not {k for k in w.docs if k.startswith("checkouts/") and "evt_cap004" in (w.docs[k][0].get("events_seen") or [])},
       "nothing marked seen while the event is still pending")
+
+# ── finalize child failure, then automatic replay (replay_pending) ──────────
+check(HOOK_STEPS["finalize_checkout"]["tool"][0]["finalize"].get("return_result") is True,
+      "the webhook awaits its finalize child (no fire-and-forget)")
+check([a.get("step") for a in HOOK_STEPS["finalize_checkout"]["next"]["arcs"]] == ["check_finalize"]
+      and [a.get("step") for a in HOOK_STEPS["check_finalize"]["next"]["arcs"]] == ["finalize_failed", "finalized"],
+      "finalize_checkout -> check_finalize -> finalize_failed | finalized")
+check("replay_pending" in HOOK_STEPS["handle_event"]["tool"]["input"]
+      and yaml.safe_load(open(HOOK))["workload"].get("replay_pending") is False,
+      "handle_event binds replay_pending (off by default)")
+
+w = World()
+cid = create_flight(w)["checkout"]["checkout_id"]
+w.hold("pi_1")
+event(w, "evt_cap005", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
+r = hook(w, "evt_cap005")
+check(r["route"] == "finalize" and w.doc(cid)["state"] == "authorized", "delivery: authorized, route finalize")
+check(hook(w, "", replay_pending=True)["transition"] == "nothing_pending", "replay_pending with nothing pending: a no-op")
+c = check_fin(w, r, {"status": "error", "error": "timeout"})  # the child timed out / failed before its claim
+check(c["status"] == "error" and c["error"] == "finalize_failed" and c["route"] == "retry"
+      and c["pending_recorded"] is True and c["state"] == "authorized",
+      "failed finalize child: checkout still authorized -> route retry, recorded")
+pending = w.docs["payment_events/evt_cap005"][0]
+check(pending["state"] == "pending" and pending["error"]["code"] == "finalize_failed" and pending["attempts"] == 1,
+      "the failed finalization is persisted as pending (attempt 1)")
+msg = raises(FINALIZE_FAILED, c)
+check("evt_cap005" in msg and "finalize_failed" in msg and "at finalize" in msg,
+      "finalize_failed ends the run FAILED, naming the event")
+c = check_fin(w, r, {"status": "ok"})  # child returned ok but never claimed (e.g. lost result)
+check(c["route"] == "retry" and c["error"] == "finalize_incomplete"
+      and w.docs["payment_events/evt_cap005"][0]["attempts"] == 2,
+      "an ok child that left the checkout authorized is still a failure (attempt 2)")
+# the scheduler's replay_pending run: picks the record, re-runs the handler, finalizes
+r = hook(w, "", replay_pending=True)
+check(r["replay"] is True and r["event_id"] == "evt_cap005" and r["transition"] == "duplicate"
+      and r["route"] == "finalize" and r["finalize_uid"] == ALICE,
+      "replay_pending picks the pending event; the recorded capture routes to finalize again")
+check(w.docs["payment_events/evt_cap005"][0]["state"] == "pending", "still pending while the replayed finalize runs")
+claim, out = finalize_and_settle(w, cid, flight=ok_flight_envelope())
+check(out["checkout"]["state"] == "confirmed" and len(w.calls("POST", "/capture")) == 1,
+      "the replayed finalize books and captures once")
+c = check_fin(w, r, out)
+check(c["route"] == "done" and c["state"] == "confirmed", "check_finalize: finalized")
+rec = w.docs["payment_events/evt_cap005"][0]
+check(rec["state"] == "resolved" and rec["resolution"] == "finalized:confirmed", "the replay resolves the record")
+check(hook(w, "", replay_pending=True)["transition"] == "nothing_pending", "nothing left to replay")
+r = hook(w, "evt_cap005")
+check(r["transition"] == "duplicate" and r["route"] == "done", "a later redelivery is a plain duplicate")
+
+# a concurrent SPA finalize owns the checkout (booking): not a failure
+w = World()
+cid = create_flight(w)["checkout"]["checkout_id"]
+w.hold("pi_1")
+event(w, "evt_cap006", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
+r = hook(w, "evt_cap006")
+check(run(w, action="finalize", checkout_id=cid)["route"] == "book_flight", "the SPA's finalize claims first")
+c = check_fin(w, r, run(w, action="finalize", checkout_id=cid))
+check(c["route"] == "done" and c["state"] == "booking" and "payment_events/evt_cap006" not in w.docs,
+      "the webhook finalize lost the claim to the SPA: done, nothing recorded")
+
+# Firestore down at check_finalize / at the replay query
+w = World()
+cid = create_flight(w)["checkout"]["checkout_id"]
+w.hold("pi_1")
+event(w, "evt_cap007", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
+r = hook(w, "evt_cap007")
+w.fs_down = "checkouts/"
+c = check_fin(w, r, {})
+check(c["route"] == "retry" and c["error"] == "store_unavailable" and c["pending_recorded"] is True,
+      "check_finalize cannot read the checkout: retry, recorded")
+w.fs_down = "payment_events"
+r = hook(w, "", replay_pending=True)
+check(r["route"] == "retry" and r["error"] == "store_unavailable" and r["pending_recorded"] is False,
+      "replay_pending cannot query payment_events: the scheduled run fails visibly")
+w.fs_down = ""
+
+# ordering and the attempt cap
+w = World()
+w.docs["payment_events/evt_old001"] = ({"event_id": "evt_old001", "state": "pending", "failed_at_ms": 100}, 0)
+w.docs["payment_events/evt_new001"] = ({"event_id": "evt_new001", "state": "pending", "failed_at_ms": 200}, 0)
+w.docs["payment_events/evt_res001"] = ({"event_id": "evt_res001", "state": "resolved", "failed_at_ms": 1}, 0)
+w.stripe = lambda req, url, method: (_ for _ in ()).throw(_http_error(url, 503, {"error": {"message": "down"}}))
+r = hook(w, "", replay_pending=True)
+check(r["event_id"] == "evt_old001" and r["route"] == "retry", "replay_pending takes the least recently failed record")
+r = hook(w, "", replay_pending=True)
+check(r["event_id"] == "evt_new001", "a failed replay moves to the back of the queue")
+for _ in range(7):
+    hook(w, "evt_old001", replay_pending=True)
+rec = w.docs["payment_events/evt_old001"][0]
+check(rec["state"] == "exhausted" and rec["attempts"] == 8, "after 8 failures a record is exhausted (ops alert)")
+w.docs["payment_events/evt_new001"][0]["failed_at_ms"] = 10 ** 15
+check(hook(w, "", replay_pending=True)["event_id"] == "evt_new001",
+      "replay_pending skips exhausted records")
 
 # the Firestore project cannot be steered by a caller binding
 w = World()

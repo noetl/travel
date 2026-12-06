@@ -30,12 +30,20 @@ metadata:
     redelivers. A transient failure (Firestore/Stripe unreachable, credential,
     CAS conflict, internal) is therefore never a normal result: the event id is
     written to payment_events/{event_id} (state pending) and the run ends
-    FAILED at `delivery_failed`. Replaying is re-running this playbook with
-    {"id": "evt_..."}; the handler is idempotent (events_seen) and a replay of
-    an already-recorded capture event routes to finalize again.
+    FAILED at `delivery_failed`. The finalize child is awaited and checked the
+    same way: a checkout still `authorized` after it (child error, timeout)
+    records the event pending and ends FAILED at `finalize_failed`.
+
+    REPLAY. {"replay_pending": true} (no id) takes the least recently failed
+    pending record and runs it through the same path; a scheduler executes it
+    periodically (go-live checklist). {"id": "evt_..."} replays one event. The
+    handler is idempotent (events_seen) and a replay of an already-recorded
+    capture event routes to finalize again while the checkout is `authorized`.
+    After 8 failures a record goes to `exhausted` (ops alert).
 
 workload:
   id: ""
+  replay_pending: false
 
 workflow:
   - step: start
@@ -53,8 +61,9 @@ workflow:
       kind: python
       input:
         event_id: "{{ workload.id | default('') }}"
+        replay_pending: "{{ workload.replay_pending | default(false) }}"
       code: |
-        # @@INCLUDE core.py webhook.py@@
+        # @@INCLUDE core.py pending.py webhook.py@@
     next:
       spec: { mode: exclusive }
       arcs:
@@ -71,18 +80,7 @@ workflow:
       input:
         failure: "{{ handle_event }}"
       code: |
-        # The delivery was already acked, so Stripe will not retry: end the run
-        # FAILED so it is visible, and leave payment_events/{event_id} pending
-        # for the replay (docs/architecture/payments-stripe.md, Webhook failures).
-        import json
-        _f = failure if isinstance(failure, dict) else {}
-        if isinstance(failure, str):
-            try:
-                _f = json.loads(failure)
-            except Exception:
-                _f = {}
-        raise RuntimeError("stripe webhook %s not handled (%s, pending_recorded=%s); replay it"
-                           % (_f.get("event_id"), _f.get("error"), _f.get("pending_recorded")))
+        # @@INCLUDE failed.py@@
     next:
       spec: { mode: exclusive }
       arcs:
@@ -90,13 +88,15 @@ workflow:
 
   - step: finalize_checkout
     desc: Book and settle via the same idempotent finalize the SPA calls
-    # Fire-and-forget (no return_result): the delivery is already acked, and the
-    # checkout document is where the outcome lands. A ONE-ITEM LIST so a failed
-    # child cannot fail this run after the transition was written.
+    # Awaited (return_result) so `check_finalize` sees the outcome. A ONE-ITEM
+    # LIST so the error rule is evaluated (single_tool_policy_rule_test): a
+    # failed or timed-out child still reaches `check_finalize`, which records
+    # the event pending and fails the run if the checkout was not finalized.
     tool:
       - finalize:
           kind: playbook
           path: muno/playbooks/payments
+          return_result: true
           # run + the 180s provider booking + settle (capture/cancel, Firestore).
           timeout: 300
           payload:
@@ -109,6 +109,46 @@ workflow:
                 - when: "{{ output.status == 'error' }}"
                   then:
                     do: continue
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: check_finalize
+
+  - step: check_finalize
+    desc: Re-read the checkout; still authorized means finalize failed (record pending, fail the run)
+    tool:
+      kind: python
+      input:
+        handle: "{{ handle_event }}"
+        finalize_result: "{{ finalize_checkout | default({}) }}"
+      code: |
+        # @@INCLUDE core.py pending.py finalize_check.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        # Own sinks, not delivery_failed/done: those were skipped when
+        # handle_event routed here (scripts/playbook_skip_topology_test.py).
+        - when: "{{ check_finalize.route == 'retry' }}"
+          step: finalize_failed
+        - step: finalized
+
+  - step: finalize_failed
+    desc: Fail the run when the finalize child did not finalize the checkout (the event is pending replay)
+    tool:
+      kind: python
+      input:
+        failure: "{{ check_finalize }}"
+      code: |
+        # @@INCLUDE failed.py@@
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
+
+  - step: finalized
+    desc: The finalize child claimed or settled the checkout
+    tool:
+      kind: noop
     next:
       spec: { mode: exclusive }
       arcs:

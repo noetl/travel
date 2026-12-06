@@ -4,7 +4,6 @@
 # test key. A forged or replayed body (or a direct execution of this playbook)
 # can therefore only replay a real event of ours, which every transition below
 # treats idempotently.
-EVENT_ID_RE = re.compile(r"^evt_[A-Za-z0-9]{6,128}$")
 HANDLED = ("payment_intent.amount_capturable_updated", "payment_intent.succeeded",
            "payment_intent.payment_failed", "payment_intent.canceled",
            "charge.refunded", "charge.dispute.created")
@@ -48,8 +47,7 @@ def _plan(etype, obj, state):
     return None, {}, False
 
 
-def _handle():
-    eid = _text(event_id)
+def _handle(eid):
     if not EVENT_ID_RE.match(eid):
         return _err("webhook", "validation_error", "no Stripe event id in the delivery")
     event = _stripe("GET", "/v1/events/" + eid)  # raises livemode_refused on a live event
@@ -96,11 +94,8 @@ def _handle():
 # ── failures: the gateway already acked, so Stripe will NOT redeliver ───────
 # A permanent failure (no/forged event id, a live event) is a normal result. A
 # transient one must not be: the event id is written to payment_events/{id}
-# (state pending) and the run routes to `delivery_failed`, which ends it FAILED.
-# Replay = re-run this playbook with the event id (idempotent via events_seen).
-PENDING_EVENTS = "payment_events/"
-
-
+# (pending.py) and the run routes to `delivery_failed`, which ends it FAILED.
+# `replay_pending` (no id) takes the oldest pending record instead of a delivery.
 def _permanent(exc):
     if exc.code in ("validation_error", "livemode_refused"):
         return True
@@ -108,45 +103,23 @@ def _permanent(exc):
     return exc.code.startswith("stripe_") and exc.status == 404
 
 
-def _record_pending(eid, code, message):
-    if not EVENT_ID_RE.match(eid):
-        return False
-    try:
-        status, _body = _fs_call("PATCH", PENDING_EVENTS + eid, body={"fields": {
-            k: _fs_encode(v) for k, v in {
-                "event_id": eid, "state": "pending", "error": {"code": code, "message": _text(message)[:300]},
-                "failed_at_ms": _now_ms()}.items()}})
-        return status == 200
-    except Exception:
-        return False
-
-
-def _resolve_pending(eid):
-    # Only touches a record a failed run left; a 404/precondition miss is the
-    # usual case and is ignored.
-    if not EVENT_ID_RE.match(eid):
-        return
-    try:
-        _fs_call("PATCH", PENDING_EVENTS + eid,
-                 query=[("currentDocument.exists", "true"), ("updateMask.fieldPaths", "state"),
-                        ("updateMask.fieldPaths", "resolved_at_ms")],
-                 body={"fields": {"state": _fs_encode("resolved"), "resolved_at_ms": _fs_encode(_now_ms())}})
-    except Exception:
-        pass
-
-
 _eid = _text(event_id)
+_replay = _truthy(globals().get("replay_pending"))
 try:
-    result = _handle()
+    if _replay and not _eid:
+        _eid = _next_pending()
+    if _replay and not _eid:
+        result = dict(_ok("webhook"), transition="nothing_pending", route="done")
+    else:
+        result = _handle(_eid)
 except PaymentError as exc:
     result = _err("webhook", exc.code, exc.message)
     if not _permanent(exc):
-        result.update(route="retry", retryable=True, event_id=_eid,
-                      pending_recorded=_record_pending(_eid, exc.code, exc.message))
+        _retry(result, _eid, exc.code, exc.message)
 except Exception as exc:
-    result = _err("webhook", "internal", type(exc).__name__)
-    result.update(route="retry", retryable=True, event_id=_eid,
-                  pending_recorded=_record_pending(_eid, "internal", type(exc).__name__))
-if result.get("route") != "retry":
-    _resolve_pending(_eid)
+    result = _retry(_err("webhook", "internal", type(exc).__name__), _eid, "internal", type(exc).__name__)
 result.setdefault("route", "done")
+result["replay"] = _replay
+if result["route"] == "done":
+    # A finalize route is resolved by `check_finalize` once the child landed.
+    _resolve_pending(_eid, result.get("transition") or result.get("error") or "done")
