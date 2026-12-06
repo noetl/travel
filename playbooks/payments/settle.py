@@ -30,33 +30,43 @@ def _find_envelope(value, depth=0):
     return None
 
 
+UNKNOWN_OUTCOME = {"code": "provider_outcome_unknown",
+                   "message": "We could not confirm whether the booking was made; your card hold is kept "
+                              "and our team will check it."}
+
+
 def _provider_outcome(kind, raw):
+    # -> ("booked" | "failed" | "unknown", ref, details, error)
+    # Only an EXPLICIT provider error is "failed" (the hold is released). No
+    # envelope (child timeout, lost result, worker crash) or an ok envelope
+    # without a reference is "unknown": the provider may have booked, so the
+    # hold is kept for review rather than leaving an unpaid booking.
     env = _find_envelope(raw)
     if env is None:
-        return False, "", {}, {"code": "provider_no_result",
-                               "message": "The provider did not answer, so nothing was booked."}
+        return "unknown", "", {}, UNKNOWN_OUTCOME
     data = _as_dict(env.get("data"))
     if env.get("isError") or data.get("ok") is False:
-        return False, "", {}, {"code": _text(data.get("code"), "provider_failed"),
-                               "message": "The provider could not confirm the booking, so nothing was booked."}
+        return "failed", "", {}, {"code": _text(data.get("code"), "provider_failed"),
+                                  "message": "The provider could not confirm the booking, so nothing was booked."}
     if kind == "flight":
         order = _as_dict(data.get("order"))
         ref = _text(data.get("booking_reference") or order.get("booking_reference"))
         order_id = _text(data.get("order_id") or order.get("id"))
         if not (ref or order_id):
-            return False, "", {}, {"code": "provider_no_reference",
-                                   "message": "The airline returned no booking reference, so nothing was booked."}
-        return True, ref or order_id, {"order_id": order_id, "booking_reference": ref,
-                                       "total_amount": _text(order.get("total_amount")),
-                                       "total_currency": _text(order.get("total_currency"))}, None
+            return "unknown", "", {}, UNKNOWN_OUTCOME
+        return "booked", ref or order_id, {"order_id": order_id, "booking_reference": ref,
+                                           "total_amount": _text(order.get("total_amount")),
+                                           "total_currency": _text(order.get("total_currency"))}, None
     ref = _text(data.get("booking_reference"))
-    if not ref or _text(data.get("status")).upper() in FAILED_PROVIDER_STATUSES:
-        return False, "", {}, {"code": "provider_no_reference",
-                               "message": "The hotel returned no confirmation, so nothing was booked."}
-    return True, ref, {"booking_reference": ref, "status": _text(data.get("status")),
-                       "hotel_name": _text(data.get("hotel_name")), "check_in": _text(data.get("checkIn")),
-                       "check_out": _text(data.get("checkOut")), "total_amount": _text(data.get("totalNet")),
-                       "total_currency": _text(data.get("currency"))}, None
+    if _text(data.get("status")).upper() in FAILED_PROVIDER_STATUSES:
+        return "failed", "", {}, {"code": "provider_" + _text(data.get("status")).lower(),
+                                  "message": "The hotel could not confirm the booking, so nothing was booked."}
+    if not ref:
+        return "unknown", "", {}, UNKNOWN_OUTCOME
+    return "booked", ref, {"booking_reference": ref, "status": _text(data.get("status")),
+                           "hotel_name": _text(data.get("hotel_name")), "check_in": _text(data.get("checkIn")),
+                           "check_out": _text(data.get("checkOut")), "total_amount": _text(data.get("totalNet")),
+                           "total_currency": _text(data.get("currency"))}, None
 
 
 def _price_drift(quote, details):
@@ -79,10 +89,16 @@ def _settle():
     if doc.get("state") != "booking":
         return _ok("finalize", doc)  # already settled by a concurrent run
     kind = doc.get("kind")
-    ok, ref, details, error = _provider_outcome(kind, flight_result if kind == "flight" else hotel_result)
+    outcome, ref, details, error = _provider_outcome(kind, flight_result if kind == "flight" else hotel_result)
     pi_id = doc.get("payment_intent_id")
     quote = _as_dict(doc.get("quote"))
-    if ok:
+    if outcome == "unknown":
+        # Keep the hold (no capture, no cancel): ops reconcile with the provider
+        # (clientReference = checkout_id for HotelBeds) and capture or cancel.
+        doc, _ = _transition(cid, ("booking",), {"state": "needs_review", "error": error,
+                                                 "ops_review": {"reason": "provider_outcome_unknown"}})
+        return _ok("finalize", doc)
+    if outcome == "booked":
         captured = None
         for _attempt in range(2):  # same Idempotency-Key, so a retry cannot double-capture
             try:

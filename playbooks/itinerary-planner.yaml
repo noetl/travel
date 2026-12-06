@@ -577,12 +577,9 @@ workflow:
         anthropic_secret_name: "{{ workload.anthropic_secret_name | default('shastara-eval') }}"
         anthropic_workspace_id: "{{ workload.anthropic_workspace_id | default('wrkspc_01Ac7pHmUHKP8xGne1VEaZuB') }}"
         claude_thinking: "{{ workload.claude_thinking | default('disabled') }}"
-        # Stripe checkout hand-off (docs/architecture/payments-stripe.md).
-        # off (default): Book CTAs keep the direct TEST booking below.
-        # canary: only uids in payments_canary_uids get the checkout.
-        # on: everyone gets the checkout.
-        payments_checkout_mode: "{{ workload.payments_checkout_mode | default('off') }}"
-        payments_canary_uids: "{{ workload.payments_canary_uids | default([]) }}"
+        # Stripe checkout hand-off: PAYMENTS_CHECKOUT_MODE / PAYMENTS_CANARY_UIDS
+        # are constants in the code below, NOT inputs (a workload value is
+        # caller-controlled through the gateway, so it cannot be a rollout gate).
       code: |
         import base64
         import copy
@@ -595,6 +592,14 @@ workflow:
         import urllib.error
         import urllib.parse
         import urllib.request
+
+        # Stripe checkout hand-off (docs/architecture/payments-stripe.md).
+        # Constants, not workload: a caller can set any workload variable, so a
+        # workload flag would let anyone opt in. Changing these is a code
+        # change + re-register. off: Book CTAs keep the direct TEST booking;
+        # canary: only uids in PAYMENTS_CANARY_UIDS; on: every signed-in uid.
+        PAYMENTS_CHECKOUT_MODE = "off"
+        PAYMENTS_CANARY_UIDS = ()
 
         def _as_dict(value):
             if isinstance(value, dict):
@@ -1927,19 +1932,14 @@ workflow:
         def _payments_checkout_active():
             # Stripe checkout hand-off flag. Anything unrecognised is "off", so
             # a typo can never silently move bookings onto the payment path.
-            _mode = str(globals().get("payments_checkout_mode") or "off").strip().lower()
+            # Read from the in-code constants only, never from step inputs.
+            _mode = str(PAYMENTS_CHECKOUT_MODE or "off").strip().lower()
             if _mode == "on":
                 return True
             if _mode != "canary":
                 return False
-            _uids = globals().get("payments_canary_uids")
-            if isinstance(_uids, str):
-                try:
-                    _uids = json.loads(_uids)
-                except Exception:
-                    _uids = [u.strip() for u in _uids.split(",")]
             _me = str(user_uid or "").strip()
-            return bool(_me) and _me != "guest" and _me in [str(u).strip() for u in (_uids or [])]
+            return bool(_me) and _me != "guest" and _me in [str(u).strip() for u in (PAYMENTS_CANARY_UIDS or ())]
 
         def _payment_checkout_intent(kind):
             # The SPA opens its Stripe checkout from this; the server re-prices,

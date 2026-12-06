@@ -26,10 +26,16 @@ metadata:
 
     Anything else completes with `transition: ignored`.
 
+    FAILURES. The gateway acks the delivery once forwarded, so Stripe never
+    redelivers. A transient failure (Firestore/Stripe unreachable, credential,
+    CAS conflict, internal) is therefore never a normal result: the event id is
+    written to payment_events/{event_id} (state pending) and the run ends
+    FAILED at `delivery_failed`. Replaying is re-running this playbook with
+    {"id": "evt_..."}; the handler is idempotent (events_seen) and a replay of
+    an already-recorded capture event routes to finalize again.
+
 workload:
   id: ""
-  firestore_project: shastaratech-noetl-prod
-  firestore_database: "(default)"
 
 workflow:
   - step: start
@@ -47,8 +53,6 @@ workflow:
       kind: python
       input:
         event_id: "{{ workload.id | default('') }}"
-        firestore_project: "{{ workload.firestore_project | default('shastaratech-noetl-prod') }}"
-        firestore_database: "{{ workload.firestore_database | default('(default)') }}"
       code: |
         # ── muno payments core (generated into every payments python step) ──────────
         # SOURCE OF TRUTH: playbooks/payments/core.py. scripts/build_payments_playbooks.py
@@ -60,7 +64,8 @@ workflow:
         #   * the Stripe key must be sk_test_/rk_test_ (else `live_key_refused`, and no
         #     request is sent), and every Stripe response/event must be livemode:false;
         #   * Duffel tokens must be duffel_test_; HotelBeds must be the sandbox host.
-        # Hosts, secret names and pricing are CONSTANTS, not workload: a caller can pass
+        # Hosts, secret names, the Firestore project/database and pricing are
+        # CONSTANTS, not workload: a caller can pass
         # any workload variable through the gateway, and none of these may be steerable
         # (a workload `duffel_api_base` would ship the bearer to an arbitrary host, and
         # a workload markup could price a booking below cost).
@@ -84,6 +89,10 @@ workflow:
         METADATA_TOKEN_URL = ("http://metadata.google.internal/computeMetadata/v1/"
                               "instance/service-accounts/default/token")
         SECRETS_PROJECT = "shastaratech-noetl-prod"
+        # The checkout store. Constants, not workload: a caller-chosen project could
+        # hold a forged checkout (its own quote/provider) that finalize would book.
+        FIRESTORE_PROJECT = "shastaratech-noetl-prod"
+        FIRESTORE_DATABASE = "(default)"
         STRIPE_API = "https://api.stripe.com"
         STRIPE_VERSION = "2024-06-20"
         STRIPE_SECRET = "stripe-api-test"
@@ -234,9 +243,7 @@ workflow:
         # ── Firestore REST (inline, like threads.yaml) ──────────────────────────────
         def _fs_root():
             return ("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents/"
-                    % (_text(globals().get("firestore_project"), SECRETS_PROJECT) or SECRETS_PROJECT,
-                       urllib.parse.quote(_text(globals().get("firestore_database"), "(default)") or "(default)",
-                                          safe="()")))
+                    % (FIRESTORE_PROJECT, urllib.parse.quote(FIRESTORE_DATABASE, safe="()")))
 
 
         def _fs_encode(value):
@@ -642,6 +649,12 @@ workflow:
                 out["checkout_id"] = cid
                 if eid in seen:
                     out["transition"] = "duplicate"
+                    # A replay of a recorded capture event still finalizes a checkout
+                    # left `authorized` (its first finalize child failed or never ran);
+                    # finalize's own CAS claim makes that idempotent.
+                    if _plan(etype, obj, doc.get("state"))[2] and doc.get("state") == "authorized":
+                        out["route"] = "finalize"
+                        out["finalize_uid"] = _text(doc.get("uid"))
                     return dict(_ok("webhook", doc), **out)
                 allowed, fields, finalize = _plan(etype, obj, doc.get("state"))
                 write = {"events_seen": (seen + [eid])[-EVENTS_SEEN_CAP:]}
@@ -657,25 +670,98 @@ workflow:
                         out["route"] = "finalize"
                         out["finalize_uid"] = _text(doc.get("uid"))
                     return dict(_ok("webhook", doc), **out)
-            return _err("webhook", "conflict", "checkout kept changing; finalize will reconcile it")
+            raise PaymentError("conflict", "checkout kept changing while recording the event")
 
 
+        # ── failures: the gateway already acked, so Stripe will NOT redeliver ───────
+        # A permanent failure (no/forged event id, a live event) is a normal result. A
+        # transient one must not be: the event id is written to payment_events/{id}
+        # (state pending) and the run routes to `delivery_failed`, which ends it FAILED.
+        # Replay = re-run this playbook with the event id (idempotent via events_seen).
+        PENDING_EVENTS = "payment_events/"
+
+
+        def _permanent(exc):
+            if exc.code in ("validation_error", "livemode_refused"):
+                return True
+            # Stripe does not know the id (a forged or foreign delivery): nothing to retry.
+            return exc.code.startswith("stripe_") and exc.status == 404
+
+
+        def _record_pending(eid, code, message):
+            if not EVENT_ID_RE.match(eid):
+                return False
+            try:
+                status, _body = _fs_call("PATCH", PENDING_EVENTS + eid, body={"fields": {
+                    k: _fs_encode(v) for k, v in {
+                        "event_id": eid, "state": "pending", "error": {"code": code, "message": _text(message)[:300]},
+                        "failed_at_ms": _now_ms()}.items()}})
+                return status == 200
+            except Exception:
+                return False
+
+
+        def _resolve_pending(eid):
+            # Only touches a record a failed run left; a 404/precondition miss is the
+            # usual case and is ignored.
+            if not EVENT_ID_RE.match(eid):
+                return
+            try:
+                _fs_call("PATCH", PENDING_EVENTS + eid,
+                         query=[("currentDocument.exists", "true"), ("updateMask.fieldPaths", "state"),
+                                ("updateMask.fieldPaths", "resolved_at_ms")],
+                         body={"fields": {"state": _fs_encode("resolved"), "resolved_at_ms": _fs_encode(_now_ms())}})
+            except Exception:
+                pass
+
+
+        _eid = _text(event_id)
         try:
             result = _handle()
         except PaymentError as exc:
-            # The gateway already acked the delivery (202 on forward), so Stripe does
-            # NOT redeliver a failed run. The SPA's own finalize/get_status calls
-            # re-read Stripe and converge the checkout regardless.
             result = _err("webhook", exc.code, exc.message)
+            if not _permanent(exc):
+                result.update(route="retry", retryable=True, event_id=_eid,
+                              pending_recorded=_record_pending(_eid, exc.code, exc.message))
         except Exception as exc:
             result = _err("webhook", "internal", type(exc).__name__)
+            result.update(route="retry", retryable=True, event_id=_eid,
+                          pending_recorded=_record_pending(_eid, "internal", type(exc).__name__))
+        if result.get("route") != "retry":
+            _resolve_pending(_eid)
         result.setdefault("route", "done")
     next:
       spec: { mode: exclusive }
       arcs:
         - when: "{{ handle_event.route == 'finalize' }}"
           step: finalize_checkout
+        - when: "{{ handle_event.route == 'retry' }}"
+          step: delivery_failed
         - step: done
+
+  - step: delivery_failed
+    desc: Fail the run on a transient handler failure (the event is pending replay)
+    tool:
+      kind: python
+      input:
+        failure: "{{ handle_event }}"
+      code: |
+        # The delivery was already acked, so Stripe will not retry: end the run
+        # FAILED so it is visible, and leave payment_events/{event_id} pending
+        # for the replay (docs/architecture/payments-stripe.md, Webhook failures).
+        import json
+        _f = failure if isinstance(failure, dict) else {}
+        if isinstance(failure, str):
+            try:
+                _f = json.loads(failure)
+            except Exception:
+                _f = {}
+        raise RuntimeError("stripe webhook %s not handled (%s, pending_recorded=%s); replay it"
+                           % (_f.get("event_id"), _f.get("error"), _f.get("pending_recorded")))
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: end
 
   - step: finalize_checkout
     desc: Book and settle via the same idempotent finalize the SPA calls
@@ -686,7 +772,8 @@ workflow:
       - finalize:
           kind: playbook
           path: muno/playbooks/payments
-          timeout: 60
+          # run + the 180s provider booking + settle (capture/cancel, Firestore).
+          timeout: 300
           payload:
             uid: "{{ handle_event.finalize_uid }}"
             action: finalize

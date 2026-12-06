@@ -9,7 +9,9 @@ metadata:
     record (owner decision 2026-11-26, option A): the traveller's card is
     authorised into Adiona's Stripe account, Adiona books the provider (Duffel
     balance / HotelBeds invoice), and the hold is captured only after the
-    provider confirms. A failed booking cancels the hold, so nothing is charged.
+    provider confirms. A booking the provider explicitly refuses cancels the
+    hold, so nothing is charged; an unknown outcome (child timeout, no result)
+    keeps the hold and goes to needs_review (provider_outcome_unknown).
 
     GENERATED FILE. Source: playbooks/payments/{payments.yaml.in,core.py,run.py,
     settle.py}; regenerate with `python3 scripts/build_payments_playbooks.py`.
@@ -59,8 +61,6 @@ workload:
   title: ""
   request_id: ""
   gateway_url: ""
-  firestore_project: shastaratech-noetl-prod
-  firestore_database: "(default)"
 
 workflow:
   - step: start
@@ -94,8 +94,6 @@ workflow:
         title: "{{ workload.title | default('') }}"
         request_id: "{{ workload.request_id | default('') }}"
         gateway_url: "{{ workload.gateway_url | default('') }}"
-        firestore_project: "{{ workload.firestore_project | default('shastaratech-noetl-prod') }}"
-        firestore_database: "{{ workload.firestore_database | default('(default)') }}"
       code: |
         # @@INCLUDE core.py run.py@@
     next:
@@ -114,7 +112,8 @@ workflow:
   - step: book_flight
     desc: Book the claimed Duffel offer (TEST env) for the checkout's travellers
     # A ONE-ITEM LIST so the error rule is evaluated (single_tool_policy_rule_test):
-    # a failed provider child must still reach `settle`, which releases the hold.
+    # a failed provider child must still reach `settle`, which releases the hold
+    # on an explicit provider error and holds it (needs_review) on no result.
     tool:
       - provider:
           kind: playbook
@@ -171,8 +170,6 @@ workflow:
         hotel_result: "{{ book_hotel | default({}) }}"
         request_id: "{{ workload.request_id | default('') }}"
         gateway_url: "{{ workload.gateway_url | default('') }}"
-        firestore_project: "{{ workload.firestore_project | default('shastaratech-noetl-prod') }}"
-        firestore_database: "{{ workload.firestore_database | default('(default)') }}"
       code: |
         # @@INCLUDE core.py settle.py@@
     next:

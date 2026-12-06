@@ -33,16 +33,27 @@ confirmPayment (Payment Element; card data goes to Stripe only) ─▶ hold plac
 finalize ──────────────▶ GET PI: requires_capture?
                          CAS authorized→booking
                          kind: playbook ───────────────────────▶ create_order /
-                                                                 book_hotel ──▶ ok:   capture
-                                                                                fail: cancel (hold released)
-get_status (poll) ◀───────────────────────────────────────────────────────────── confirmed | booking_failed_released
+                                                                 book_hotel ──▶ ok:      capture
+                                                                                error:   cancel (hold released)
+                                                                                unknown: hold kept, needs_review
+get_status (poll) ◀───────────────────────────────────────────────────────────── confirmed | booking_failed_released | needs_review
 ```
+
+`settle` releases the hold **only on an explicit provider error** (`isError`,
+`ok: false`, or a HotelBeds `FAILED`/`CANCELLED` status). No result at all (the
+180s child timed out, the envelope was lost, the worker died) or an ok answer
+without a booking reference is an *unknown* outcome: the provider may have
+booked, so the checkout goes to `needs_review` with
+`error.code = provider_outcome_unknown` (and `ops_review.reason` the same), the
+hold is neither captured nor cancelled, and ops reconcile with the provider
+(HotelBeds `clientReference` = checkout id) before capturing or cancelling.
 
 The webhook (`payment_intent.amount_capturable_updated`) runs the same `finalize`
 as the checkout's own uid, so 3DS redirects and closed tabs still complete.
 `finalize` never trusts its caller: it re-reads the PaymentIntent from Stripe, and
-only `requires_capture` with the quoted amount, currency and `metadata.checkout_id`
-claims the checkout. The claim is a Firestore compare-and-set
+only `requires_capture` with `amount` **and** `amount_capturable` both exactly the
+quoted total (under- or over-authorised is `amount_mismatch`), the quoted
+currency and `metadata.checkout_id` claims the checkout. The claim is a Firestore compare-and-set
 (`currentDocument.updateTime`), so two finalizes book once.
 
 ## Checkout states (`checkouts/{checkout_id}`)
@@ -61,7 +72,7 @@ create returns the same checkout and the same PaymentIntent.
 | `booking_failed_released` | provider failed; the hold was cancelled, nothing charged |
 | `canceled` | the PI was cancelled or expired before a booking |
 | `refund_pending` / `refunded` | after `cancel_booking` / `charge.refunded` |
-| `needs_review` | capture failed after a booking, amount mismatch, booking stuck >10 min, or a capture without a booking |
+| `needs_review` | capture failed after a booking, unknown provider outcome (hold kept), amount mismatch, booking stuck >10 min, or a capture without a booking |
 
 `ops_review` records non-terminal flags (`provider_price_drift`, `dispute`).
 
@@ -91,14 +102,42 @@ path that is `settle`, otherwise `run`):
 Guards fail closed: a key that is not `sk_test_`/`rk_test_` gives `live_key_refused`
 before any request; any Stripe object or event with `livemode: true` gives
 `livemode_refused`; Duffel must be `duffel_test_`; HotelBeds must be the sandbox
-host. Hosts, secret names and pricing are constants in code, not workload (a
-workload variable is caller-controlled through the gateway). Every Stripe POST
+host. Hosts, secret names, the Firestore project/database (`FIRESTORE_PROJECT`,
+`FIRESTORE_DATABASE`) and pricing are constants in code, not workload (a workload
+variable is caller-controlled through the gateway; a caller-chosen Firestore
+project could hold a forged checkout that finalize would book). Every Stripe POST
 carries `Idempotency-Key: checkout:{id}:{create|capture|cancel|refund:n}`.
 
 The webhook trusts only the event `id` from the delivered body and re-fetches the
-event from Stripe. Because the gateway acks a delivery once forwarded, a failed
-webhook run is **not** redelivered by Stripe; the SPA's finalize/get_status calls
-converge the checkout anyway.
+event from Stripe.
+
+### Webhook failures (the delivery is already acked)
+
+The gateway acks a delivery once it forwards it, so Stripe **never redelivers**,
+and the SPA may be closed. A transient handler failure therefore must not end as a
+normal result. Design (smallest one that fits the push ingress as built):
+
+- **Permanent** (no/malformed event id, a live-mode event, an id Stripe answers 404
+  for): a normal `status: error` result, route `done`; there is nothing to retry.
+- **Transient** (Firestore or Stripe unreachable/5xx/429, credential errors, CAS
+  conflicts exhausted, any unexpected exception): the event id is written to
+  `payment_events/{event_id}` (`state: pending`, `error`, `failed_at_ms`), the
+  result carries `route: retry`, `retryable: true`, `pending_recorded`, and the run
+  goes to `delivery_failed`, which raises so the execution ends **FAILED** (visible
+  in execution traces and alerting). Nothing is added to `events_seen`.
+- **Replay** = execute `muno/playbooks/payments-webhook` with `{"id": "evt_…"}`
+  for each pending record (or each FAILED execution). The handler is idempotent:
+  a recorded event is a `duplicate`, and a duplicate capture event for a checkout
+  still `authorized` routes to `finalize` again (its CAS claim books once). A
+  successful run marks the record `state: resolved`.
+- If Firestore itself is down, the pending write fails too (`pending_recorded:
+  false`); the FAILED execution and Stripe's own event log (`GET /v1/events`,
+  30 days) are then the record to replay from.
+
+An automated sweep of `payment_events` (a scheduled replay) is not built: there is
+no scheduler in this repo yet. Until it exists, replaying pending events is an ops
+step and part of the go-live checklist. The `finalize_checkout` child timeout is
+300s, which covers `run`, the 180s provider booking and `settle`.
 
 ## Refunds and cancellation (sketch)
 
@@ -113,9 +152,13 @@ converge the checkout anyway.
 
 ## Chat path flag
 
-`itinerary-planner` workload `payments_checkout_mode`: `off` (default, the direct
-TEST booking is unchanged), `canary` (only `payments_canary_uids`), `on`. When
-active, the Book CTA emits a `payment_checkout` widget and requests no provider
+`itinerary-planner` `extract_turn` constants `PAYMENTS_CHECKOUT_MODE` (`off`
+shipped: the direct TEST booking is unchanged; `canary`: only
+`PAYMENTS_CANARY_UIDS`; `on`) and `PAYMENTS_CANARY_UIDS` (empty). They are
+**constants in code, not workload**: a workload value is caller-controlled through
+the gateway, so it cannot gate a rollout. There is no trusted server-side config
+source in this repo yet; turning the flag on is a code change and a re-register.
+When active, the Book CTA emits a `payment_checkout` widget and requests no provider
 tool. `scripts/payments_flag_test.py` checks that `off` is decision-for-decision
 identical to `origin/main`.
 
@@ -148,5 +191,7 @@ Real test-card run (after the owner's go-live steps below):
    `playbooks/subscriptions/stripe-test.yaml` (pin first, per AGENT-GUIDE §4).
 4. Build adiona/frontend with `REACT_APP_STRIPE_PUBLISHABLE_KEY=pk_test_…`.
 5. Run the cards above with a QA account; trace each execution.
+6. Decide who replays `payment_events/*` with `state: pending` (and FAILED
+   `payments-webhook` executions) and how often, until a scheduled sweep exists.
 
 Live keys and real money are out of scope and remain the owner's decision.

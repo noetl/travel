@@ -69,6 +69,12 @@ def _handle():
         out["checkout_id"] = cid
         if eid in seen:
             out["transition"] = "duplicate"
+            # A replay of a recorded capture event still finalizes a checkout
+            # left `authorized` (its first finalize child failed or never ran);
+            # finalize's own CAS claim makes that idempotent.
+            if _plan(etype, obj, doc.get("state"))[2] and doc.get("state") == "authorized":
+                out["route"] = "finalize"
+                out["finalize_uid"] = _text(doc.get("uid"))
             return dict(_ok("webhook", doc), **out)
         allowed, fields, finalize = _plan(etype, obj, doc.get("state"))
         write = {"events_seen": (seen + [eid])[-EVENTS_SEEN_CAP:]}
@@ -84,16 +90,63 @@ def _handle():
                 out["route"] = "finalize"
                 out["finalize_uid"] = _text(doc.get("uid"))
             return dict(_ok("webhook", doc), **out)
-    return _err("webhook", "conflict", "checkout kept changing; finalize will reconcile it")
+    raise PaymentError("conflict", "checkout kept changing while recording the event")
 
 
+# ── failures: the gateway already acked, so Stripe will NOT redeliver ───────
+# A permanent failure (no/forged event id, a live event) is a normal result. A
+# transient one must not be: the event id is written to payment_events/{id}
+# (state pending) and the run routes to `delivery_failed`, which ends it FAILED.
+# Replay = re-run this playbook with the event id (idempotent via events_seen).
+PENDING_EVENTS = "payment_events/"
+
+
+def _permanent(exc):
+    if exc.code in ("validation_error", "livemode_refused"):
+        return True
+    # Stripe does not know the id (a forged or foreign delivery): nothing to retry.
+    return exc.code.startswith("stripe_") and exc.status == 404
+
+
+def _record_pending(eid, code, message):
+    if not EVENT_ID_RE.match(eid):
+        return False
+    try:
+        status, _body = _fs_call("PATCH", PENDING_EVENTS + eid, body={"fields": {
+            k: _fs_encode(v) for k, v in {
+                "event_id": eid, "state": "pending", "error": {"code": code, "message": _text(message)[:300]},
+                "failed_at_ms": _now_ms()}.items()}})
+        return status == 200
+    except Exception:
+        return False
+
+
+def _resolve_pending(eid):
+    # Only touches a record a failed run left; a 404/precondition miss is the
+    # usual case and is ignored.
+    if not EVENT_ID_RE.match(eid):
+        return
+    try:
+        _fs_call("PATCH", PENDING_EVENTS + eid,
+                 query=[("currentDocument.exists", "true"), ("updateMask.fieldPaths", "state"),
+                        ("updateMask.fieldPaths", "resolved_at_ms")],
+                 body={"fields": {"state": _fs_encode("resolved"), "resolved_at_ms": _fs_encode(_now_ms())}})
+    except Exception:
+        pass
+
+
+_eid = _text(event_id)
 try:
     result = _handle()
 except PaymentError as exc:
-    # The gateway already acked the delivery (202 on forward), so Stripe does
-    # NOT redeliver a failed run. The SPA's own finalize/get_status calls
-    # re-read Stripe and converge the checkout regardless.
     result = _err("webhook", exc.code, exc.message)
+    if not _permanent(exc):
+        result.update(route="retry", retryable=True, event_id=_eid,
+                      pending_recorded=_record_pending(_eid, exc.code, exc.message))
 except Exception as exc:
     result = _err("webhook", "internal", type(exc).__name__)
+    result.update(route="retry", retryable=True, event_id=_eid,
+                  pending_recorded=_record_pending(_eid, "internal", type(exc).__name__))
+if result.get("route") != "retry":
+    _resolve_pending(_eid)
 result.setdefault("route", "done")

@@ -8,7 +8,8 @@
 #   * the Stripe key must be sk_test_/rk_test_ (else `live_key_refused`, and no
 #     request is sent), and every Stripe response/event must be livemode:false;
 #   * Duffel tokens must be duffel_test_; HotelBeds must be the sandbox host.
-# Hosts, secret names and pricing are CONSTANTS, not workload: a caller can pass
+# Hosts, secret names, the Firestore project/database and pricing are
+# CONSTANTS, not workload: a caller can pass
 # any workload variable through the gateway, and none of these may be steerable
 # (a workload `duffel_api_base` would ship the bearer to an arbitrary host, and
 # a workload markup could price a booking below cost).
@@ -32,6 +33,10 @@ SCHEMA = "muno.payments.v1"
 METADATA_TOKEN_URL = ("http://metadata.google.internal/computeMetadata/v1/"
                       "instance/service-accounts/default/token")
 SECRETS_PROJECT = "shastaratech-noetl-prod"
+# The checkout store. Constants, not workload: a caller-chosen project could
+# hold a forged checkout (its own quote/provider) that finalize would book.
+FIRESTORE_PROJECT = "shastaratech-noetl-prod"
+FIRESTORE_DATABASE = "(default)"
 STRIPE_API = "https://api.stripe.com"
 STRIPE_VERSION = "2024-06-20"
 STRIPE_SECRET = "stripe-api-test"
@@ -182,9 +187,7 @@ def _extract_token(raw):
 # ── Firestore REST (inline, like threads.yaml) ──────────────────────────────
 def _fs_root():
     return ("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents/"
-            % (_text(globals().get("firestore_project"), SECRETS_PROJECT) or SECRETS_PROJECT,
-               urllib.parse.quote(_text(globals().get("firestore_database"), "(default)") or "(default)",
-                                  safe="()")))
+            % (FIRESTORE_PROJECT, urllib.parse.quote(FIRESTORE_DATABASE, safe="()")))
 
 
 def _fs_encode(value):

@@ -145,7 +145,11 @@ def _do_finalize(uid):
     quote = _as_dict(doc.get("quote"))
     status = _text(pi.get("status"))
     if status == "requires_capture":
-        if (_int(pi.get("amount_capturable")) < _int(quote.get("total_minor"))
+        # Exactly the quote, both ways: an under-authorisation cannot cover the
+        # booking, and an over-authorisation means the PI is not the one we made.
+        total = _int(quote.get("total_minor"))
+        if (total <= 0 or _int(pi.get("amount")) != total
+                or _int(pi.get("amount_capturable")) != total
                 or _text(pi.get("currency")).upper() != _text(quote.get("currency")).upper()
                 or _text(_as_dict(pi.get("metadata")).get("checkout_id")) != cid):
             doc, _ = _transition(cid, CLAIMABLE_STATES, {"state": "needs_review", "error": {

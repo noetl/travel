@@ -27,7 +27,7 @@ import yaml
 
 PAY = "playbooks/payments.yaml"
 HOOK = "playbooks/payments-webhook.yaml"
-PROJECT = "test-project"
+PROJECT = "shastaratech-noetl-prod"  # a constant in core.py, never an input
 FS_ROOT = "https://firestore.googleapis.com/v1/projects/%s/databases/(default)/documents/" % PROJECT
 ALICE, BOB = "auth0|alice", "auth0|bob"
 failures = []
@@ -46,6 +46,7 @@ def steps_of(path):
 PAY_STEPS = steps_of(PAY)
 HOOK_STEPS = steps_of(HOOK)
 RUN = PAY_STEPS["run"]["tool"]["code"]
+DELIVERY_FAILED = HOOK_STEPS["delivery_failed"]["tool"]["code"]
 SETTLE = PAY_STEPS["settle"]["tool"]["code"]
 HANDLE = HOOK_STEPS["handle_event"]["tool"]["code"]
 
@@ -124,6 +125,7 @@ class World:
         self.capture_fails = False
         self.stripe_livemode = False
         self.callbacks = []
+        self.fs_down = ""       # Firestore answers 503 for paths with this prefix
 
     # ── router ──
     def urlopen(self, req, timeout=None):
@@ -159,6 +161,8 @@ class World:
         path, _, query = rest.partition("?")
         path = urllib.parse.unquote(path)
         q = urllib.parse.parse_qs(query)
+        if self.fs_down and path.startswith(self.fs_down):
+            raise _http_error(url, 503, {})
         if method == "GET":
             if path not in self.docs:
                 raise _http_error(url, 404, {})
@@ -167,6 +171,8 @@ class World:
         assert method == "PATCH", method
         if q.get("currentDocument.exists") == ["false"] and path in self.docs:
             raise _http_error(url, 409, {})
+        if q.get("currentDocument.exists") == ["true"] and path not in self.docs:
+            raise _http_error(url, 404, {})
         if "currentDocument.updateTime" in q:
             if self.conflict_next:
                 self.conflict_next -= 1
@@ -260,8 +266,6 @@ def exec_step(world, code, bindings):
     urllib.request.urlopen = world.urlopen
     try:
         g = dict(bindings)
-        g.setdefault("firestore_project", PROJECT)
-        g.setdefault("firestore_database", "(default)")
         g.setdefault("request_id", "")
         g.setdefault("gateway_url", "")
         exec(compile(code, "<step>", "exec"), g)
@@ -319,6 +323,17 @@ run_inputs = set(PAY_STEPS["run"]["tool"]["input"])
 for forbidden in ("amount", "total", "pricing", "stripe_secret_name", "duffel_api_base",
                   "hotelbeds_api_base", "stripe_api_base", "markup_bps"):
     check(forbidden not in run_inputs, "run does not bind a client-steerable %r" % forbidden)
+for name, inputs, wl in (("run", run_inputs, yaml.safe_load(open(PAY))["workload"]),
+                         ("settle", set(PAY_STEPS["settle"]["tool"]["input"]), {}),
+                         ("handle_event", set(HOOK_STEPS["handle_event"]["tool"]["input"]),
+                          yaml.safe_load(open(HOOK))["workload"])):
+    check(not ({"firestore_project", "firestore_database"} & (inputs | set(wl))),
+          "%s: the Firestore project/database are not workload or step inputs" % name)
+check("FIRESTORE_PROJECT = \"shastaratech-noetl-prod\"" in RUN and "globals().get(\"firestore_" not in RUN,
+      "the Firestore project is a constant in core.py")
+check(HOOK_STEPS["finalize_checkout"]["tool"][0]["finalize"]["timeout"]
+      >= PAY_STEPS["book_flight"]["tool"][0]["provider"]["timeout"] + 60,
+      "the webhook's finalize child outlives the 180s provider booking plus settle")
 arcs = PAY_STEPS["run"]["next"]["arcs"]
 check([a.get("step") for a in arcs] == ["book_flight", "book_hotel", "done"], "run routes book_flight | book_hotel | done")
 check(PAY_STEPS["book_flight"]["tool"][0]["provider"]["path"] == "automation/agents/mcp/duffel"
@@ -464,12 +479,24 @@ check(out["checkout"]["state"] == "booking_failed_released" and out["checkout"][
       "provider failure: booking_failed_released with the provider's code")
 check(w.pis["pi_1"]["status"] == "canceled" and not w.calls("POST", "/capture")
       and w.calls("POST", "/cancel")[0][3] == "checkout:%s:cancel" % cid, "hold cancelled (no capture), keyed")
-w2 = World()
-cid2 = create_flight(w2)["checkout"]["checkout_id"]
-w2.hold("pi_1")
-_, out = finalize_and_settle(w2, cid2, flight={})
-check(out["checkout"]["state"] == "booking_failed_released" and out["checkout"]["error"]["code"] == "provider_no_result",
-      "no provider result at all (child timed out): hold released")
+# an UNKNOWN provider outcome keeps the hold: the provider may have booked
+for label, flight in (("no provider result at all (child timed out)", {}),
+                      ("child error without an MCP envelope", {"provider": {"status": "error", "error": "timeout"}}),
+                      ("ok envelope without any booking reference",
+                       {"provider": {"isError": False, "data": {"ok": True, "order": {}}}})):
+    w2 = World()
+    cid2 = create_flight(w2)["checkout"]["checkout_id"]
+    w2.hold("pi_1")
+    _, out = finalize_and_settle(w2, cid2, flight=flight)
+    check(out["checkout"]["state"] == "needs_review"
+          and out["checkout"]["error"]["code"] == "provider_outcome_unknown"
+          and w2.doc(cid2)["ops_review"] == {"reason": "provider_outcome_unknown"},
+          "%s: needs_review (provider_outcome_unknown)" % label)
+    check(w2.pis["pi_1"]["status"] == "requires_capture" and not w2.calls("POST", "/cancel")
+          and not w2.calls("POST", "/capture"), "%s: the hold is kept (no cancel, no capture)" % label)
+    again = run(w2, action="finalize", checkout_id=cid2)
+    check(again["route"] == "done" and again["checkout"]["state"] == "needs_review",
+          "%s: a later finalize does not book again" % label)
 
 # capture fails after the provider booked -> needs_review, not confirmed
 w = World()
@@ -520,6 +547,16 @@ w.pis["pi_1"].update(status="requires_capture", amount_capturable=100)
 r = run(w, action="finalize", checkout_id=cid)
 check(r["route"] == "done" and w.doc(cid)["state"] == "needs_review"
       and w.doc(cid)["error"]["code"] == "amount_mismatch", "authorised amount below the quote: needs_review, no booking")
+for label, over in (("capturable above the quote", {"amount_capturable": 12346}),
+                    ("PI amount above the quote", {"amount": 99999, "amount_capturable": 12345}),
+                    ("PI amount and capturable both above the quote", {"amount": 99999, "amount_capturable": 99999})):
+    w = World()
+    cid = create_flight(w)["checkout"]["checkout_id"]
+    w.pis["pi_1"].update(status="requires_capture", **over)
+    r = run(w, action="finalize", checkout_id=cid)
+    check(r["route"] == "done" and w.doc(cid)["state"] == "needs_review"
+          and w.doc(cid)["error"]["code"] == "amount_mismatch",
+          "over-authorised (%s): needs_review, no booking" % label)
 
 # stuck booking
 w = World()
@@ -553,6 +590,13 @@ check(out["checkout"]["state"] == "confirmed" and out["checkout"]["provider_ref"
       "hotel confirmed; the traveller is charged the quoted total")
 check(w.doc(cid)["ops_review"] == {"reason": "provider_price_drift", "drift_minor": 1000},
       "a provider re-price above the hold is recorded for ops")
+w2 = World()
+cid2 = create_hotel(w2)["checkout"]["checkout_id"]
+w2.hold("pi_1")
+claim2 = run(w2, action="finalize", checkout_id=cid2)
+out = settle(w2, claim2, hotel={"provider": {"isError": False, "data": {"ok": True, "status": "CANCELLED"}}})
+check(out["checkout"]["state"] == "booking_failed_released" and w2.pis["pi_1"]["status"] == "canceled",
+      "hotel: an explicit CANCELLED status from the provider releases the hold")
 
 # ── cancel_booking (sketch, disabled) ──────────────────────────────────────
 check(run(w, action="cancel_booking", checkout_id=cid)["error"] == "not_enabled"
@@ -586,9 +630,13 @@ check(r["transition"] == "requires_payment->authorized" and r["route"] == "final
       "amount_capturable_updated: authorized, then finalize as the checkout's own uid")
 check(w.doc(cid)["events_seen"] == ["evt_cap001"], "event id recorded")
 r = hook(w, "evt_cap001")
-check(r["transition"] == "duplicate" and r["route"] == "done", "redelivery of the same event is a duplicate no-op")
+check(r["transition"] == "duplicate" and r["route"] == "finalize" and w.doc(cid)["events_seen"] == ["evt_cap001"],
+      "redelivery while still authorized: duplicate (no write), finalize again (its CAS claim books once)")
 claim = run(w, action="finalize", checkout_id=cid)
 check(claim["route"] == "book_flight", "finalize books from authorized")
+check(run(w, action="finalize", checkout_id=cid)["route"] == "done", "a second finalize does not claim again")
+r = hook(w, "evt_cap001")
+check(r["transition"] == "duplicate" and r["route"] == "done", "redelivery once booking: a duplicate no-op")
 
 # forged body: the gateway forwards a body claiming capture, Stripe says the event is a failure
 w = World()
@@ -635,6 +683,64 @@ event(w, "evt_cap002", "payment_intent.amount_capturable_updated", w.pis["pi_1"]
 w.conflict_next = 1
 r = hook(w, "evt_cap002")
 check(r["transition"] == "requires_payment->authorized", "a CAS conflict is retried after a re-read")
+
+# permanent failures are normal results (nothing to replay)
+w = World()
+check(hook(w, "evt_unknown2")["route"] == "done" and "payment_events/evt_unknown2" not in w.docs,
+      "an event id Stripe does not know: route done, nothing recorded for replay")
+
+# transient failures after the ingress ack: recorded durably, run ends FAILED, replay converges
+w = World()
+cid = create_flight(w)["checkout"]["checkout_id"]
+w.hold("pi_1")
+event(w, "evt_cap003", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
+w.fs_down = "checkouts/"
+r = hook(w, "evt_cap003")
+check(r["status"] == "error" and r["error"] == "store_unavailable" and r["route"] == "retry"
+      and r["retryable"] is True and r["pending_recorded"] is True,
+      "Firestore down: not a normal result (route retry, retryable)")
+pending = w.docs.get("payment_events/evt_cap003", ({}, 0))[0]
+check(pending.get("state") == "pending" and pending.get("error", {}).get("code") == "store_unavailable",
+      "the event id is persisted as pending for replay")
+try:
+    exec(compile(DELIVERY_FAILED, "<delivery_failed>", "exec"), {"failure": r})
+    raised = ""
+except RuntimeError as exc:
+    raised = str(exc)
+check("evt_cap003" in raised and "store_unavailable" in raised, "delivery_failed ends the run FAILED, naming the event")
+w.fs_down = ""
+r = hook(w, "evt_cap003")  # the replay
+check(r["transition"] == "requires_payment->authorized" and r["route"] == "finalize",
+      "replay after recovery: authorized, then finalize")
+check(w.docs["payment_events/evt_cap003"][0]["state"] == "resolved", "a successful replay resolves the pending record")
+r = hook(w, "evt_cap003")
+check(r["transition"] == "duplicate" and r["route"] == "finalize",
+      "replaying a recorded capture event while still authorized routes to finalize again")
+claim, out = finalize_and_settle(w, cid, flight=ok_flight_envelope())
+check(out["checkout"]["state"] == "confirmed", "the replayed finalize books and captures")
+check(hook(w, "evt_cap003")["route"] == "done", "after confirmed, a replay is a plain duplicate")
+
+w = World()
+cid = create_flight(w)["checkout"]["checkout_id"]
+event(w, "evt_cap004", "payment_intent.amount_capturable_updated", w.pis["pi_1"])
+real_stripe = w.stripe
+w.stripe = lambda req, url, method: (_ for _ in ()).throw(_http_error(url, 503, {"error": {"message": "down"}}))
+r = hook(w, "evt_cap004")
+check(r["route"] == "retry" and r["error"].startswith("stripe_") and r["pending_recorded"] is True,
+      "Stripe 5xx on the event re-fetch: retry, recorded")
+w.stripe = real_stripe
+w.conflict_next = 3
+w.hold("pi_1")
+r = hook(w, "evt_cap004")
+check(r["route"] == "retry" and r["error"] == "conflict", "CAS conflicts exhausted: retry, not a normal result")
+check(not {k for k in w.docs if k.startswith("checkouts/") and "evt_cap004" in (w.docs[k][0].get("events_seen") or [])},
+      "nothing marked seen while the event is still pending")
+
+# the Firestore project cannot be steered by a caller binding
+w = World()
+r = create_flight(w, firestore_project="attacker-project", firestore_database="evil")
+check(r["status"] == "ok" and any(k.startswith("checkouts/") for k in w.docs),
+      "a caller-supplied firestore_project/database is ignored (constant prod root)")
 
 if failures:
     print("\n%d failure(s)" % len(failures))
